@@ -124,3 +124,13 @@ venv.bak/
 
 # mypy
 .mypy_cache/
+
+# workspace
+*.code-workspace
+
+# Frontend
+cylinter/web/frontend/node_modules/
+cylinter/web/frontend/dist/_modules/
+
+#
+tests/

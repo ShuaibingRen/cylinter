@@ -9,462 +9,82 @@ import pandas as pd
 
 from natsort import natsorted
 
-import seaborn as sns
 import matplotlib.pyplot as plt
-from matplotlib.backends.qt_compat import QtWidgets
-from matplotlib.widgets import Slider, Button
-from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.backends.backend_qt5agg import (
-    FigureCanvas, NavigationToolbar2QT as NavigationToolbar
-)
-
-from qtpy.QtCore import QTimer
-
-import napari
-from magicgui import magicgui
+from scipy.stats import norm
 
 from ..utils import (
-    input_check, read_markers, marker_channel_number, sort_qc_report,
-    single_channel_pyramid, categorical_cmap, get_filepath, 
-    reorganize_dfcolumns, compute_gmm
+    ModuleResult, input_check, read_markers, reorganize_dfcolumns,
+    sort_qc_report, compute_gmm
 )
+from ..report_builder import ReportBuilder
 
 logger = logging.getLogger(__name__)
 
-arbitrary_selection_toggle = False
-sample_index = 1
 
-
-def callback(self, viewer, sample, samples_to_run, data, ratios_melt, initial_callback, selection_widget, selection_layout, hist_widget, hist_layout, cycles_dir, qc_report, report_path): 
-    
-    if sample in data['Sample'].unique():
-        
-        print()
-
-        check, markers_filepath = input_check(self)
-
-        # read marker metadata
-        markers, abx_channels = read_markers( 
-            markers_filepath=markers_filepath,
-            counterstain_channel=self.counterstainChannel,
-            markers_to_exclude=self.markersToExclude, data=None
-        )
-
-        # clear existing channels from Napari window if they exist
-        viewer.layers.clear()
-
-        # isolate sample data
-        group = ratios_melt[ratios_melt['sample'] == sample]
-        
-        # loop over last cycle only
-        cycle_ratio = group['cycle'].unique()[-1]
-
-        # isolate ratio data
-        cycle_data = group[group['cycle'] == cycle_ratio]
-        first_dna = cycle_ratio.split('/')[0]
-        last_dna = cycle_ratio.split('/')[1]
-
-        # add cell segmentation outlines to Napari viewer
-        file_path = get_filepath(self, check, sample, 'SEG')
-        seg, min, max = single_channel_pyramid(file_path, channel=0)
-        viewer.add_image(
-            seg, rgb=False, blending='additive',
-            opacity=0.5, colormap='gray', visible=False,
-            name='segmentation', contrast_limits=(min, max)
-        )
- 
-        # add last DNA image to Napari viewer
-        file_path = get_filepath(self, check, sample, 'TIF')
-        channel_number = marker_channel_number(self, markers, last_dna)
-        dna_last, min, max = single_channel_pyramid(
-            file_path, channel=channel_number
-        )
-        viewer.add_image(
-            dna_last, rgb=False, blending='additive', 
-            colormap='magenta', name=last_dna,
-            contrast_limits=(min, max)
-        )
-
-        # add first DNA image to Napari viewer
-        file_path = get_filepath(self, check, sample, 'TIF')
-        channel_number = marker_channel_number(self, markers, first_dna)
-        dna_first, min, max = single_channel_pyramid(
-            file_path, channel=channel_number
-        )
-        viewer.add_image(
-            dna_first, rgb=False, blending='additive',
-            colormap='green', name=first_dna,
-            contrast_limits=(min, max)
-        )
-
-        # remove hist_widget dock and layout attributes from layout if exist
-        if not initial_callback:
-            viewer.window.remove_dock_widget(hist_widget)
-
-            count = hist_layout.count()
-            for i in range(count - 1, -1, -1):
-                item = hist_layout.itemAt(i)
-                widget = item.widget()
-                if widget:
-                    widget.setParent(None)
-
-        # generate a blank figure canvas
-        canvas = FigureCanvas(Figure(figsize=(5.5, 4.5)))
-
-        # add navigation tool bar and figure canvas to hist_layout
-        hist_layout.addWidget(NavigationToolbar(canvas, hist_widget))
-        hist_layout.addWidget(canvas)
-        
-        #######################################################################
-        # plot histogram
-
-        sns.set_style('whitegrid')
-
-        # get figure object from canvas
-        fig = canvas.figure
-
-        fig.subplots_adjust(left=0.25, bottom=0.25)
-
-        # set plot title
-        log10 = '$Log_{10}$'
-        fig.suptitle(
-            f'Sample={sample}  {log10}({self.counterstainChannel}/{last_dna})',
-            size=10
-        )
-
-        # get axis object from canvas
-        ax = canvas.figure.subplots()
-        ax2 = ax.twinx()
-
-        # plot log(cycle 1/n) histogram for current sample
-        counts, bins, patches = ax.hist(
-            cycle_data['log10(ratio)'], bins=self.numBinsCorrelation,
-            density=False, color='grey', ec='none', alpha=0.75,
-            histtype='stepfilled', range=None, label='before'
-        )
-
-        ax.set_ylabel('Count', size=13)
-        ax2.set_ylabel('GMM density')
-        
-        ax.tick_params(axis='x', labelsize=10)
-        ax.tick_params(axis='y', labelsize=10)
-
-        # add sliders to plot
-        axcolor = 'lightgoldenrodyellow'
-        axLowerCutoff = fig.add_axes(
-            [0.25, 0.15, 0.65, 0.03], facecolor=axcolor)
-        axUpperCutoff = fig.add_axes(
-            [0.25, 0.1, 0.65, 0.03], facecolor=axcolor)
-
-        # specify data range
-        rnge = [bins.min(), bins.max()]
-
-        # convert histogram data to 2D numpy array with 1 column to pass to GMM
-        gmm_data = cycle_data['log10(ratio)'].values.reshape(-1, 1)
-
-        # compute GMM
-        comp_lower_percentile, comp_upper_percentile = compute_gmm(
-            data=gmm_data, x_min=rnge[0], x_max=rnge[1], ax=ax2
-        )
-        try:
-            lowerCutoff, upperCutoff = qc_report['cycleCorrelation'][sample]
-            if lowerCutoff is None or upperCutoff is None:
-                lowerCutoff, upperCutoff = (
-                    comp_lower_percentile, comp_upper_percentile
-                )
-
-        except (TypeError, KeyError, ValueError):
-            # use GMM to assign default lower and upper thresholds
-            lowerCutoff, upperCutoff = (
-                comp_lower_percentile, comp_upper_percentile
-            )
-
-        # add slider functionality
-        sLower = Slider(
-            axLowerCutoff, 'lowerCutoff', rnge[0], rnge[1],
-            valinit=lowerCutoff, valstep=(rnge[1] / 100000))
-        sLower.label.set_fontsize(11)
-        sLower.label.set_color('b')
-        sUpper = Slider(
-            axUpperCutoff, 'upperCutoff', rnge[0], rnge[1],
-            valinit=upperCutoff, valstep=(rnge[1] / 100000))
-        sUpper.label.set_fontsize(11)
-        sUpper.label.set_color('r')
-
-        # specify function for updating sliders
-        def update(val):
-
-            # remove current lines
-            [i.remove() for i in ax.get_lines()]
-
-            # new cutoffs
-            lowerCutoff = sLower.val
-            upperCutoff = sUpper.val
-
-            # update plot with cutoffs
-            blueLine = ax.axvline(
-                x=lowerCutoff, c='b', linewidth=2.5)
-            redLine = ax.axvline(
-                x=upperCutoff, c='r', linewidth=2.5)
-            
-            return lowerCutoff, upperCutoff
-
-        # update sliders when moved
-        sLower.on_changed(update)
-        sUpper.on_changed(update)
-
-        # add vbars to plot
-        update(val=None)
-        
-        # add button to show selected centroids in Napari viewer
-        button_ax = fig.add_axes([0.65, 0.025, 0.25, 0.06])
-        button = Button(
-            button_ax, 'Plot Points', color=axcolor, hovercolor='0.975'
-        )
-        button.label.set_fontsize(11)
-
-        def apply_cutoffs(event):
-
-            # get current cutoffs
-            lowerCutoff, upperCutoff = update(val=None)
-
-            # get indices in log(ratio) series outside
-            # lower and upper cutoffs
-            idxs = list(
-                cycle_data['index'][
-                    (cycle_data['log10(ratio)'] < lowerCutoff) |
-                    (cycle_data['log10(ratio)'] > upperCutoff)])
-
-            # filter group data by selecting
-            # indices NOT in idxs
-            sample_data = data[data['Sample'] == sample]
-            drop_df = sample_data.index.isin(idxs)
-            centroids = sample_data[
-                ['Y_centroid', 'X_centroid']][~drop_df]
-
-            # remove existing centroids, plot new centroid selection in Napari
-            if not centroids.empty:
-                if len(viewer.layers) == 4:
-                    viewer.layers.pop(3)
-                viewer.add_points(
-                    centroids,
-                    name='Selected Cells',
-                    properties=None,
-                    face_color='yellow',
-                    border_color='k',
-                    border_width=0.0, size=7.0)
-
-        # add button functionality
-        button.on_clicked(apply_cutoffs)
-
-        # maintain reference to button after exiting callback()
-        button_ax._button = button
-        
-        # dock (or re-dock) hist_widget to Napari window 
-        viewer.window.add_dock_widget(
-            hist_widget, name=f'Log({first_dna}/{last_dna}) histogram',
-            area='right'
-        )
-
-        # remove and re-dock selection_widget if it exists 
-        # so hist_widget appears first in Napari window
-        if not initial_callback:
-            viewer.window.remove_dock_widget(selection_widget)
-            viewer.window.add_dock_widget(
-                selection_widget, name='Sample Selector', area='right'
-            )
-
-        #######################################################################
-        
-        @magicgui(
-            layout='horizontal',
-            call_button='Apply Gates and Move to Next Sample -->'
-        )
-        def next_sample(sample):
-
-            global arbitrary_selection_toggle
-            global sample_index
-            
-            # get current cutoffs
-            lowerCutoff, upperCutoff = update(val=None)
-
-            if lowerCutoff <= upperCutoff:
-            
-                # store cutoffs in QC report
-                qc_report['cycleCorrelation'][sample] = [
-                    float(lowerCutoff), float(upperCutoff)
-                ]
-
-                # sort and dump updated qc_report to YAML file
-                qc_report_sorted = sort_qc_report(
-                    qc_report, module='cycleCorrelation', order=None
-                )
-                f = open(report_path, 'w')
-                yaml.dump(
-                    qc_report_sorted, f, sort_keys=False, allow_unicode=False
-                )
-                
-                napari.utils.notifications.show_info(
-                    f'Sliders updated to ({lowerCutoff:.3f}, '
-                    f'{upperCutoff:.3f})'
-                )
-                
-                # go to next sample
-                try:
-                    if arbitrary_selection_toggle:
-                        sample_index -= 1 
-
-                    sample = samples_to_run[sample_index]
-                    
-                    initial_callback = False
-                    callback(
-                        self, viewer, sample, samples_to_run, data,
-                        ratios_melt, initial_callback, selection_widget,
-                        selection_layout, hist_widget, hist_layout,
-                        cycles_dir, qc_report, report_path 
-                    )
-
-                    sample_index += 1
-                    arbitrary_selection_toggle = False
-                
-                except IndexError:
-
-                    print()
-                    logger.info('Thresholding complete!')
-                    QTimer().singleShot(0, viewer.close)
-
-            else:
-                napari.utils.notifications.show_warning(
-                    'LowerCutoff (blue) must be lower than upperCutoff (red).'
-                )
-                pass
-        
-        next_sample.native.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed,
-            QtWidgets.QSizePolicy.Fixed,
-        )
-        
-        # give next_sample access to sample variable passed to callback
-        next_sample.sample.bind(sample)
-
-        hist_layout.addWidget(next_sample.native)
-        
-        #######################################################################
-
-        @magicgui(
-            layout='vertical', call_button='Enter',
-            sample={'choices': list(natsorted(data['Sample'].unique())), 
-                    'label': 'Go to Sample'}
-        )
-        def sample_selector(sample: str):
-
-            return sample
-
-        sample_selector.native.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed,
-            QtWidgets.QSizePolicy.Fixed
-        )
-
-        # Set the current sample value immediately after creating the widget
-        sample_selector.sample.value = sample
-
-        if initial_callback:  
-            selection_layout.addWidget(sample_selector.native)
-
-        # call connect
-        @sample_selector.called.connect
-        def sample_callback(value: str):
-
-            global arbitrary_selection_toggle
-
-            sample = value
-
-            initial_callback = False
-            callback(
-                self, viewer, sample, samples_to_run, data, ratios_melt,
-                initial_callback, selection_widget, selection_layout,
-                hist_widget, hist_layout, cycles_dir, qc_report, report_path
-            )
-
-            arbitrary_selection_toggle = True
-        
-        #######################################################################
-        napari.utils.notifications.show_info(f'Viewing sample {sample}')
-        
-    else:
-        print()
-        napari.utils.notifications.show_warning(
-            'Sample name not in filtered data.'
-        )
-
-
-# main
-def cycleCorrelation(data, self, args):
-
-    check, markers_filepath = input_check(self)
-
-    # read marker metadata
-    markers, abx_channels = read_markers( 
-        markers_filepath=markers_filepath,
-        counterstain_channel=self.counterstainChannel,
-        markers_to_exclude=self.markersToExclude, data=None
-    )
-
-    # create cycles directory if it doesn't already exist
-    cycles_dir = os.path.join(self.outDir, 'cycles')
-    if not os.path.exists(cycles_dir):
-        os.makedirs(cycles_dir)
-    
-    # read QC report
+def compute(data, self, config):
+    """对每个样本使用 GMM 计算 DNA 周期比率的上下阈值。
+
+    计算 log10(counterstainChannel / dna_cycle_i) 比率，
+    对最后一个周期比率使用 GMM 拟合并计算阈值。
+    若 QC Report 中已存在该样本阈值则优先使用。
+
+    Args:
+        data: pd.DataFrame，包含所有样本和通道的数据
+        self: QC 实例，包含 counterstainChannel、numBinsCorrelation 等配置
+        config: Config 实例
+
+    Returns:
+        ModuleResult，其中：
+            params: {sample_name: [lower_cutoff, upper_cutoff], ...}
+            review_data: {sample_name: {ratio_values, bins, n, gmm_model,
+                          lower, upper, range, cycle_ratio, last_dna}, ...}
+            metadata: {ratios_melt: pd.DataFrame} - 用于 apply 中的过滤
+    """
+    # 读取 QC report
     report_path = os.path.join(self.outDir, 'cylinter_report.yml')
     try:
         qc_report = yaml.safe_load(open(report_path))
-        reload_report = False
         if qc_report is None:
             qc_report = {}
-            reload_report = True
-        if ('cycleCorrelation' not in qc_report or 
-                qc_report['cycleCorrelation'] is None):
+        if ('cycleCorrelation' not in qc_report
+                or qc_report['cycleCorrelation'] is None):
             qc_report['cycleCorrelation'] = {}
-            reload_report = True
-        if reload_report:
-            qc_report_sorted = sort_qc_report(
-                qc_report, module='cycleCorrelation', order=None
-            )
-            f = open(report_path, 'w')
-            yaml.dump(
-                qc_report_sorted, f, sort_keys=False, allow_unicode=False
-            )
-            qc_report = yaml.safe_load(open(report_path))
-    except:
+    except Exception:
+        qc_report = {'cycleCorrelation': {}}
+
+    samples = natsorted(data['Sample'].unique())
+
+    if len(samples) == 0:
         logger.info(
-            'Aborting; QC report missing from CyLinter output directory. '
-            'Re-start pipeline from aggregateData module to '
-            'initialize QC report.'
+            'Aborting; Single-cell data have not been selected for analysis. '
+            'Re-run selectROIs module to select data points.'
         )
         sys.exit()
-    
-    ##########################################################
-    # get basename of DNA channels so they will not be read by 
-    # Napari as immunomarker channels  
-    dna_moniker = str(re.search(r'[^\W\d]+', self.counterstainChannel).group())  
-    
-    # get ordered list of DNA cycles
+
+    # 获取 DNA 通道的基础名称
+    dna_moniker = str(
+        re.search(r'[^\W\d]+', self.counterstainChannel).group()
+    )
+
+    # 获取有序的 DNA 周期列表
     dna_cycles = natsorted(
         data.columns[data.columns.str.contains(dna_moniker)]
     )
 
-    # compute DNA ratios
+    # 计算 DNA 比率
     ratios = pd.DataFrame(
-        [np.log10((data[self.counterstainChannel] + 0.001) / (data[i] + 0.001))
-         for i in dna_cycles]).T
+        [np.log10(
+            (data[self.counterstainChannel] + 0.001) / (data[i] + 0.001)
+        ) for i in dna_cycles]
+    ).T
 
-    # compute ratios changes column headers, create new ratio column headers
+    # 创建比率列头
     unnamed_headers = [
-        i for i in ratios.columns if i.startswith('Unnamed')]
+        i for i in ratios.columns if i.startswith('Unnamed')
+    ]
     ratio_headers = [
-        f'{self.counterstainChannel}/{i}' for i in [j for j in dna_cycles[1:]]
+        f'{self.counterstainChannel}/{i}' for i in dna_cycles[1:]
     ]
     ratio_columns = dict(zip(unnamed_headers, ratio_headers))
     ratio_columns[self.counterstainChannel] = (
@@ -473,285 +93,396 @@ def cycleCorrelation(data, self, args):
     ratios.rename(columns=ratio_columns, inplace=True)
     ratios['sample'] = data['Sample']
 
-    # melt ratios dataframe
+    # 融合比率 DataFrame
     ratios_melt = (
         ratios
         .reset_index()
-        .melt(id_vars=['sample', 'index'], var_name='cycle',
-              value_name='log10(ratio)'))
+        .melt(
+            id_vars=['sample', 'index'],
+            var_name='cycle',
+            value_name='log10(ratio)'
+        )
+    )
 
-    # convert sample and cycle columns to ordered categoricals
-    # and sort naturally on sample, cycle, and index
+    # 转换为有序分类并排序
     ratios_melt['sample'] = pd.Categorical(
-        ratios_melt['sample'], ordered=True, 
+        ratios_melt['sample'], ordered=True,
         categories=natsorted(ratios_melt['sample'].unique())
     )
     ratios_melt['cycle'] = pd.Categorical(
-        ratios_melt['cycle'], ordered=True, 
+        ratios_melt['cycle'], ordered=True,
         categories=natsorted(ratios_melt['cycle'].unique())
     )
     ratios_melt = ratios_melt.sort_values(['sample', 'cycle', 'index'])
 
-    # convert columns back to strings
+    # 转换回字符串
     ratios_melt['sample'] = ratios_melt['sample'].astype('str')
     ratios_melt['cycle'] = ratios_melt['cycle'].astype('str')
 
-    ##########################################################
-    
-    # initialize Napari viewer
-    viewer = napari.Viewer(title='CyLinter')
+    params = {}
+    review_data = {}
 
-    # generate arbitrary sample selection Qt widget
-    selection_widget = QtWidgets.QWidget()
-    selection_layout = QtWidgets.QVBoxLayout(selection_widget)
-    selection_widget.setSizePolicy(
-        QtWidgets.QSizePolicy.Fixed,
-        QtWidgets.QSizePolicy.Fixed,
-    )
-    
-    # generate distribution Qt widget
-    hist_widget = QtWidgets.QWidget()
-    hist_layout = QtWidgets.QVBoxLayout(hist_widget)
-    hist_widget.setSizePolicy(
-        QtWidgets.QSizePolicy.Fixed,
-        QtWidgets.QSizePolicy.Fixed
-    )
-    
-    # make a list of all samples in batch, select the first one
-    # for which cutoffs have not been previously assigned,
-    # and pass it to the callback
-    samples = natsorted(data['Sample'].unique())
-    
-    if len(samples) == 0:
-        print()
-        logger.info(
-            'Aborting; Single-cell data have not been selected for analysis. '
-            'Re-run selectROIs module to select data points.'
-        )
-        sys.exit()
-    
-    else:
-        samples_to_run = []
-        for sample in samples:
-            
-            try:  
-                lowerCutoff, upperCutoff = (
-                    qc_report['cycleCorrelation'][sample]
-                )
-                if (not isinstance(lowerCutoff, float) or not
-                        isinstance(upperCutoff, float)):
-                    samples_to_run.append(sample)
-                
-            except: 
-                samples_to_run.append(sample)
-        
-    try:
-        sample = samples_to_run[0]
-    
-        initial_callback = True
-        callback(
-            self, viewer, sample, samples_to_run, data, ratios_melt,
-            initial_callback, selection_widget, selection_layout,
-            hist_widget, hist_layout, cycles_dir, qc_report, report_path
-        )
-        
-        viewer.window.add_dock_widget(
-            selection_widget, name='Sample Selector', area='right'
-        )
-        
-        viewer.scale_bar.visible = True
-        viewer.scale_bar.unit = 'um'
-
-        napari.run()
-
-    except IndexError:
-        logger.info('Thresholding complete!')
-        QTimer().singleShot(0, viewer.close)
-    
-    print()
-
-    ###########################################################################
-    # save histogram plots with selected data highlighted
-
-    plot_dir = os.path.join(cycles_dir, 'plots')
-    if not os.path.exists(plot_dir):
-        os.mkdir(plot_dir)
-    
-    idxs_to_drop = {}
-    for sample in samples_to_run:
-
-        # isolate sample data
+    for sample in samples:
+        # 隔离样本数据
         group = ratios_melt[ratios_melt['sample'] == sample]
-        
-        # loop over last cycle only
+
+        # 仅使用最后一个周期比率
         cycle_ratio = group['cycle'].unique()[-1]
+        cycle_data = group[group['cycle'] == cycle_ratio]
         last_dna = cycle_ratio.split('/')[1]
-        
-        # isolate ratio data
+
+        ratio_values = cycle_data['log10(ratio)'].values
+
+        # 计算直方图
+        n, bins = np.histogram(
+            ratio_values, bins=self.numBinsCorrelation, density=False
+        )
+
+        # 数据范围
+        rnge = [bins.min(), bins.max()]
+
+        # 将数据转换为 2D 数组以传递给 GMM
+        gmm_data = ratio_values.reshape(-1, 1)
+
+        # 使用 GMM 计算阈值
+        try:
+            comp_lower, comp_upper, gmm_model = compute_gmm(
+                data=gmm_data, x_min=rnge[0], x_max=rnge[1]
+            )
+        except Exception as e:
+            logger.warning(
+                f'GMM fitting failed for sample {sample}: {e}. '
+                'Using 0.5/99.5 percentile fallback.'
+            )
+            comp_lower = np.percentile(ratio_values, 0.5)
+            comp_upper = np.percentile(ratio_values, 99.5)
+            gmm_model = None
+
+        # 检查 QC Report 中是否已存在该样本的阈值（需求 3.5）
+        try:
+            existing = qc_report['cycleCorrelation'][sample]
+            lower_cutoff, upper_cutoff = existing[0], existing[1]
+            if lower_cutoff is None or upper_cutoff is None:
+                lower_cutoff, upper_cutoff = comp_lower, comp_upper
+        except (TypeError, KeyError, ValueError, IndexError):
+            lower_cutoff, upper_cutoff = comp_lower, comp_upper
+
+        # Override 支持：CLI/YAML 覆盖值优先于 QC Report 和自动计算
+        if hasattr(config, 'overrides') and config.overrides is not None:
+            ov = config.overrides.get_module_overrides('cycleCorrelation').get(sample)
+            if ov is not None and len(ov) == 2:
+                lower_cutoff, upper_cutoff = float(ov[0]), float(ov[1])
+                logger.info('cycleCorrelation: using override for %s: %s', sample, ov)
+
+        params[sample] = [float(lower_cutoff), float(upper_cutoff)]
+
+        # 保存审查数据用于报告生成
+        review_data[sample] = {
+            'ratio_values': ratio_values,
+            'bins': bins,
+            'n': n,
+            'gmm_model': gmm_model,
+            'lower': float(lower_cutoff),
+            'upper': float(upper_cutoff),
+            'range': rnge,
+            'cycle_ratio': cycle_ratio,
+            'last_dna': last_dna,
+        }
+
+    return ModuleResult(
+        params=params,
+        review_data=review_data,
+        metadata={'ratios_melt': ratios_melt}
+    )
+
+
+def apply(data, params, self, config, ratios_melt=None):
+    """使用阈值过滤每个样本的数据，移除 DNA 周期比率超出范围的细胞。
+
+    Args:
+        data: pd.DataFrame，输入数据
+        params: dict，{sample_name: [lower_cutoff, upper_cutoff], ...}
+        self: QC 实例
+        config: Config 实例
+        ratios_melt: pd.DataFrame，compute 返回的 ratios_melt（可选，
+                     若未提供则重新计算）
+
+    Returns:
+        pd.DataFrame，过滤后的数据
+    """
+    # 读取 QC report 并更新
+    report_path = os.path.join(self.outDir, 'cylinter_report.yml')
+    try:
+        qc_report = yaml.safe_load(open(report_path))
+        if qc_report is None:
+            qc_report = {}
+    except Exception:
+        qc_report = {}
+
+    if 'cycleCorrelation' not in qc_report:
+        qc_report['cycleCorrelation'] = {}
+
+    # 将参数写入 QC Report
+    for sample, cutoffs in params.items():
+        qc_report['cycleCorrelation'][sample] = [
+            float(cutoffs[0]), float(cutoffs[1])
+        ]
+
+    # 排序并写入 QC report
+    qc_report_sorted = sort_qc_report(
+        qc_report, module='cycleCorrelation', order=None
+    )
+    with open(report_path, 'w') as f:
+        yaml.dump(qc_report_sorted, f, sort_keys=False, allow_unicode=False)
+
+    # 创建 cycles 输出目录
+    cycles_dir = os.path.join(self.outDir, 'cycles')
+    if not os.path.exists(cycles_dir):
+        os.makedirs(cycles_dir)
+
+    # 如果未提供 ratios_melt，重新计算
+    if ratios_melt is None:
+        dna_moniker = str(
+            re.search(r'[^\W\d]+', self.counterstainChannel).group()
+        )
+        dna_cycles = natsorted(
+            data.columns[data.columns.str.contains(dna_moniker)]
+        )
+        ratios = pd.DataFrame(
+            [np.log10(
+                (data[self.counterstainChannel] + 0.001)
+                / (data[i] + 0.001)
+            ) for i in dna_cycles]
+        ).T
+        unnamed_headers = [
+            i for i in ratios.columns if i.startswith('Unnamed')
+        ]
+        ratio_headers = [
+            f'{self.counterstainChannel}/{i}' for i in dna_cycles[1:]
+        ]
+        ratio_columns = dict(zip(unnamed_headers, ratio_headers))
+        ratio_columns[self.counterstainChannel] = (
+            f'{self.counterstainChannel}/{self.counterstainChannel}'
+        )
+        ratios.rename(columns=ratio_columns, inplace=True)
+        ratios['sample'] = data['Sample']
+        ratios_melt = (
+            ratios
+            .reset_index()
+            .melt(
+                id_vars=['sample', 'index'],
+                var_name='cycle',
+                value_name='log10(ratio)'
+            )
+        )
+        ratios_melt['sample'] = pd.Categorical(
+            ratios_melt['sample'], ordered=True,
+            categories=natsorted(ratios_melt['sample'].unique())
+        )
+        ratios_melt['cycle'] = pd.Categorical(
+            ratios_melt['cycle'], ordered=True,
+            categories=natsorted(ratios_melt['cycle'].unique())
+        )
+        ratios_melt = ratios_melt.sort_values(
+            ['sample', 'cycle', 'index']
+        )
+        ratios_melt['sample'] = ratios_melt['sample'].astype('str')
+        ratios_melt['cycle'] = ratios_melt['cycle'].astype('str')
+
+    # 过滤数据
+    samples = natsorted(data['Sample'].unique())
+    idxs_to_drop = {}
+
+    for sample in samples:
+        if sample not in params:
+            continue
+
+        # 隔离样本数据
+        group = ratios_melt[ratios_melt['sample'] == sample]
+
+        # 仅使用最后一个周期比率
+        cycle_ratio = group['cycle'].unique()[-1]
         cycle_data = group[group['cycle'] == cycle_ratio]
 
-        lowerCutoff, upperCutoff = qc_report['cycleCorrelation'][sample]
+        lower_cutoff, upper_cutoff = params[sample]
 
-        # select all data points if sliders were not adjusted
-        if lowerCutoff == upperCutoff:
+        # 如果上下阈值相同，选择所有数据点
+        if lower_cutoff == upper_cutoff:
             logger.info(f'All data points selected for sample {sample}.')
-            # select all data points if sliders were not adjusted
-            lowerCutoff = cycle_data['log10(ratio)'].min()
-            upperCutoff = cycle_data['log10(ratio)'].max()
+            lower_cutoff = cycle_data['log10(ratio)'].min()
+            upper_cutoff = cycle_data['log10(ratio)'].max()
         else:
             logger.info(
-                f'Applying cutoffs ({lowerCutoff:.3f}, '
-                f'{upperCutoff:.3f}) to sample {sample}'
+                f'Applying cutoffs ({lower_cutoff:.3f}, '
+                f'{upper_cutoff:.3f}) to sample {sample}'
             )
 
-        # plot DNA ratio histogram BEFORE filtering
-        fig, ax = plt.subplots()
-
-        # plot DNA ratio histogram BEFORE filtering
-        counts, bins, patches = plt.hist(
-            cycle_data['log10(ratio)'], bins=self.numBinsCorrelation,
-            density=False, color='b', ec='none', alpha=0.5,
-            histtype='stepfilled', range=None, label='before'
-        )
-
-        # apply lower and upper cutoffs
+        # 获取超出阈值范围的数据索引
         idxs = list(
             cycle_data['index'][
-                (cycle_data['log10(ratio)'] < lowerCutoff) |
-                (cycle_data['log10(ratio)'] > upperCutoff)]
+                (cycle_data['log10(ratio)'] < lower_cutoff)
+                | (cycle_data['log10(ratio)'] > upper_cutoff)
+            ]
         )
-
-        cycle_data_filtered = cycle_data[~cycle_data['index'].isin(idxs)]
-
-        # plot DNA ratio histogram AFTER filtering
-        counts, bins, patches = plt.hist(
-            cycle_data_filtered['log10(ratio)'], bins=bins,
-            density=False, color='r', ec='none', alpha=0.5,
-            histtype='stepfilled', range=None, label='before'
-        )
-        
-        log10 = '$Log_{10}$'
-        plt.xlabel(f'{log10}({self.counterstainChannel}/{last_dna}')
-        plt.ylabel('Count')
-        plt.title(f'Sample = {sample})', size=10)
-
-        legend_elements = []
-        legend_elements.append(
-            Line2D([0], [0], marker='o', color='none',
-                   label='excluded data',
-                   markerfacecolor='b', alpha=0.5,
-                   markeredgecolor='none', lw=0.001,
-                   markersize=8))
-        legend_elements.append(
-            Line2D([0], [0], marker='o', color='none',
-                   label='included data',
-                   markerfacecolor='r', alpha=0.5,
-                   markeredgecolor='none', lw=0.001,
-                   markersize=8))
-        plt.legend(
-            handles=legend_elements, prop={'size': 10},
-            loc='best')
-
-        plt.tight_layout()
-        plt.savefig(os.path.join(plot_dir, f'{sample}.pdf'))
-        plt.close('all')
 
         idxs_to_drop[sample] = idxs
 
-    # filter cells from all samples
+    # 汇总所有需要删除的索引
     indices_to_drop = set()
     for k, v in idxs_to_drop.items():
         for idx in v:
             indices_to_drop.update(set([idx]))
+
+    # 过滤数据
     data = data.loc[~data.index.isin(indices_to_drop)]
 
+    return data
+
+
+def generate_report(review_data, params, report_dir, report_builder=None,
+                    counterstain_channel=None):
+    """生成包含每个样本直方图、GMM 拟合曲线和阈值线的 HTML 报告。
+
+    Args:
+        review_data: compute 返回的 review_data
+        params: dict，{sample_name: [lower_cutoff, upper_cutoff], ...}
+        report_dir: 报告输出目录
+        report_builder: ReportBuilder 实例（可选）
+        counterstain_channel: 对比染色通道名称（用于图表标签）
+
+    Returns:
+        str，生成的 HTML 报告文件路径
+    """
+    if report_builder is None:
+        report_builder = ReportBuilder(
+            report_dir=report_dir, module_name='cycleCorrelation'
+        )
+
+    # 添加参数摘要表格
+    param_table = {}
+    for sample, cutoffs in params.items():
+        param_table[sample] = f'[{cutoffs[0]:.4f}, {cutoffs[1]:.4f}]'
+    report_builder.add_parameter_table(param_table)
+
+    # 为每个样本生成直方图
+    for sample in natsorted(review_data.keys()):
+        rd = review_data[sample]
+        ratio_values = rd['ratio_values']
+        bins = rd['bins']
+        gmm_model = rd['gmm_model']
+        lower = rd['lower']
+        upper = rd['upper']
+        rnge = rd['range']
+        cycle_ratio = rd['cycle_ratio']
+        last_dna = rd['last_dna']
+
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax2 = ax.twinx()
+
+        # 绘制直方图
+        ax.hist(
+            ratio_values, bins=bins, density=False,
+            color='grey', ec='none', alpha=0.75,
+            histtype='stepfilled', label='data'
+        )
+
+        # 绘制 GMM 拟合曲线
+        if gmm_model is not None:
+            x = np.linspace(rnge[0], rnge[1], 200)
+            for i in range(gmm_model.n_components):
+                pdf = (
+                    gmm_model.weights_[i]
+                    * norm.pdf(
+                        x,
+                        gmm_model.means_[i, 0],
+                        np.sqrt(gmm_model.covariances_[i, 0, 0])
+                    )
+                )
+                ax2.plot(x, pdf, linewidth=1.5, linestyle='--')
+
+        # 绘制阈值线
+        ax.axvline(x=lower, c='b', linewidth=2.5, label='lower cutoff')
+        ax.axvline(x=upper, c='r', linewidth=2.5, label='upper cutoff')
+
+        # 构建标签
+        channel_label = counterstain_channel or ''
+        xlabel = f'$Log_{{10}}$({channel_label}/{last_dna})'
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel('Count')
+        ax2.set_ylabel('GMM density')
+        ax.set_title(
+            f'Sample={sample}  {xlabel}',
+            size=10
+        )
+
+        # 图例
+        legend_elements = [
+            Line2D([0], [0], color='b', linewidth=2.5,
+                   label=f'lower = {lower:.4f}'),
+            Line2D([0], [0], color='r', linewidth=2.5,
+                   label=f'upper = {upper:.4f}'),
+        ]
+        ax.legend(handles=legend_elements, prop={'size': 9}, loc='best')
+
+        fig.tight_layout()
+
+        report_builder.add_section(
+            title=f'Sample: {sample}',
+            content=(
+                f'Cycle ratio: {cycle_ratio}<br>'
+                f'Lower cutoff: {lower:.4f}, Upper cutoff: {upper:.4f}'
+            ),
+            figures=[fig]
+        )
+
+    return report_builder.build()
+
+
+# 顶层入口函数
+def cycleCorrelation(data, self, args):
+    """cycleCorrelation 模块入口函数。
+
+    内部调用 compute → apply → generate_report。
+
+    Args:
+        data: pd.DataFrame，输入数据
+        self: QC 实例
+        args: Config 实例
+
+    Returns:
+        pd.DataFrame，处理后的数据
+    """
     print()
-    logger.info('Plotting cycle correlation graphs')
-    
-    # grab dna and sample columns of filtered dataframe
-    facet_input = data.loc[
-        :, data.columns.str.contains(f'{dna_moniker}|Sample')].copy()
 
-    # melt filtered dataframe
-    facet_per_cycle_melt = (
-        facet_input
-        .sample(frac=1.0)
-        .reset_index()
-        .melt(id_vars=['Sample', 'index'], var_name='cycle'))
+    check, markers_filepath = input_check(self)
 
-    # convert sample and cycle columns to ordered categorical
-    # with sorted catgories by natsorted
-    facet_per_cycle_melt['Sample'] = pd.Categorical(
-        facet_per_cycle_melt['Sample'], ordered=True,
-        categories=natsorted(
-            facet_per_cycle_melt['Sample'].unique()))
-    facet_per_cycle_melt['cycle'] = pd.Categorical(
-        facet_per_cycle_melt['cycle'], ordered=True,
-        categories=natsorted(
-            facet_per_cycle_melt['cycle'].unique()))
-
-    # sort melt on sample, cycle, and index
-    facet_per_cycle_melt = facet_per_cycle_melt.sort_values(
-        ['Sample', 'cycle', 'index'])
-
-    # plot dna intensity correlation per cycle
-    fig, ax = plt.subplots(figsize=(5, 5))
-
-    g = sns.FacetGrid(
-        facet_per_cycle_melt, col='cycle', col_wrap=5,
-        sharex=True, sharey=False
+    # 读取 marker 元数据
+    markers, abx_channels = read_markers(
+        markers_filepath=markers_filepath,
+        counterstain_channel=self.counterstainChannel,
+        markers_to_exclude=self.markersToExclude,
+        data=None
     )
 
-    g.map(
-        lambda y, color: plt.scatter(
-            facet_per_cycle_melt['value'].loc[
-                facet_per_cycle_melt['cycle'] == self.counterstainChannel], y,
-            s=0.15, linewidth=0.0, marker='o', c='r'), 'value'
-    )
-    g.set(xlabel=None)
-    g.set(ylabel=None)
-    
-    plt.savefig(
-        os.path.join(plot_dir, 'correlation.png'), dpi=600, bbox_inches='tight'
-    )
-    plt.close('all')
+    # 1. compute：计算 GMM 阈值
+    result = compute(data, self, args)
 
-    # plot dna intensity correlation per cycle (color by sample)
-    fig, ax = plt.subplots(figsize=(5, 5))
+    # 2. apply：使用阈值过滤数据
+    ratios_melt = result.metadata.get('ratios_melt')
+    data = apply(data, result.params, self, args, ratios_melt=ratios_melt)
 
-    # build cmap
-    cmap = categorical_cmap(
-        numUniqueSamples=len(facet_per_cycle_melt['Sample'].unique()),
-        numCatagories=10, cmap='tab10', continuous=False
-    )
-
-    sample_color_dict = dict(zip(
-        natsorted(facet_per_cycle_melt['Sample'].unique()), cmap.colors))
-
-    g = sns.FacetGrid(
-        facet_per_cycle_melt, col='cycle', hue='Sample',
-        col_wrap=5, sharex=True, sharey=False
-    )
-
-    g.map(
-        lambda sam, y, color, **kwargs: plt.scatter(
-            facet_per_cycle_melt.loc[
-                (facet_per_cycle_melt['Sample'] == sam.unique()[0])
-                & (facet_per_cycle_melt['cycle'] == self.counterstainChannel),
-                'value'], y,
-            c=np.reshape(sample_color_dict[sam.unique()[0]], (-1, 3)),
-            s=0.15, linewidth=0.0, marker='o', **kwargs), 'Sample', 'value'
-    )
-    g.set(xlabel=None)
-    g.set(ylabel=None)
-    
-    plt.legend(markerscale=10, bbox_to_anchor=(1.1, 1.05))
-
-    plt.savefig(
-        os.path.join(plot_dir, 'correlation_per_sample.png'),
-        dpi=600, bbox_inches='tight'
-    )
-    plt.close('all')
+    # 3. generate_report：生成 HTML 审查报告
+    report_dir = os.path.join(self.outDir, 'reports')
+    try:
+        report_path = generate_report(
+            review_data=result.review_data,
+            params=result.params,
+            report_dir=report_dir,
+            counterstain_channel=self.counterstainChannel
+        )
+        logger.info(f'Report generated: {report_path}')
+    except Exception as e:
+        logger.warning(f'Failed to generate report: {e}')
 
     data = reorganize_dfcolumns(data, markers, self.dimensionEmbedding)
 

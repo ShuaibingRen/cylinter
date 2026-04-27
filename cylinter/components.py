@@ -1,9 +1,6 @@
 import logging
 import functools
 
-import matplotlib.pyplot as plt
-import seaborn as sns
-
 from cylinter.modules.aggregateData import aggregateData
 from cylinter.modules.selectROIs import selectROIs
 from cylinter.modules.intensityFilter import intensityFilter
@@ -21,20 +18,6 @@ from cylinter.modules.frequencyStats import frequencyStats
 from cylinter.modules.curateThumbnails import curateThumbnails
 
 logger = logging.getLogger(__name__)
-
-# map matplotlib color codes to the default seaborn palette
-sns.set()
-sns.set_color_codes()
-_ = plt.plot([0, 1], color='r')
-sns.set_color_codes()
-_ = plt.plot([0, 2], color='b')
-sns.set_color_codes()
-_ = plt.plot([0, 3], color='g')
-sns.set_color_codes()
-_ = plt.plot([0, 4], color='m')
-sns.set_color_codes()
-_ = plt.plot([0, 5], color='y')
-plt.close('all')
 
 # Pipeline module order, to be filled in by the @module decorator.
 pipeline_modules = []
@@ -80,7 +63,6 @@ class QC(object):
 
                  # selectROIs -
                  delintMode=None,
-                 showAbChannels=None,
                  samplesForROISelection=None,
                  autoArtifactDetection=None,
                  artifactDetectionMethod=None,
@@ -95,8 +77,6 @@ class QC(object):
                  numBinsCorrelation=None,
 
                  # pruneOutliers -
-                 hexbins=None,
-                 hexbinGridSize=None,
 
                  # metaQC -
                  metaQC=None,
@@ -178,7 +158,6 @@ class QC(object):
         self.markersToExclude = markersToExclude
 
         self.delintMode = delintMode
-        self.showAbChannels = showAbChannels
         self.samplesForROISelection = samplesForROISelection
         self.autoArtifactDetection = autoArtifactDetection
         self.artifactDetectionMethod = artifactDetectionMethod
@@ -188,9 +167,6 @@ class QC(object):
         self.numBinsArea = numBinsArea
 
         self.numBinsCorrelation = numBinsCorrelation
-
-        self.hexbins = hexbins
-        self.hexbinGridSize = hexbinGridSize
 
         self.metaQC = metaQC
         self.default_mcsQC = default_mcs

@@ -1,0 +1,36 @@
+{
+  "name": "cylinter-selectrois-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest --run"
+  },
+  "dependencies": {
+    "@deck.gl-community/editable-layers": "^9.1.1",
+    "@deck.gl-community/layers": "^9.1.1",
+    "@deck.gl/aggregation-layers": "~9.1.11",
+    "@deck.gl/core": "~9.1.11",
+    "@deck.gl/extensions": "~9.1.11",
+    "@deck.gl/geo-layers": "~9.1.11",
+    "@deck.gl/layers": "~9.1.11",
+    "@deck.gl/mesh-layers": "~9.1.11",
+    "@deck.gl/react": "~9.1.11",
+    "@deck.gl/widgets": "~9.1.11",
+    "@hms-dbmi/viv": "^0.20.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  },
+  "devDependencies": {
+    "@testing-library/dom": "^10.4.1",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "@vitejs/plugin-react": "^4.2.1",
+    "happy-dom": "^20.9.0",
+    "jsdom": "^29.0.2",
+    "vite": "^6.2.0",
+    "vitest": "^4.1.5"
+  }
+}

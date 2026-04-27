@@ -24,32 +24,31 @@ authors = ["Gregory J. Baker <gregory_baker2@hms.harvard.edu>"]
 homepage = "https://github.com/labsyspharm/cylinter"
 
 [tool.poetry.dependencies]
-cellcutter = "*"
+# --- core pipeline ---
+cellcutter = "*"        # CLI tool used by curateThumbnails (subprocess call)
+dask = {extras = ["array"], version = "*"}
 hdbscan = "*"
 joblib = "*"
-magicgui = "*"
 matplotlib = "*"
-napari = "*"
 numpy = "<2"
 natsort = "*"
-numba = "*"
 pandas = "*"
 pyarrow = "*"
-pyqt5 = ">=5.15,<5.16"  # ensuring PyQT5
-ffmpeg = "*"
 pyyaml = "*"
-qtpy = "*"
 scikit-image = "*"
 scikit-learn = "*"
 seaborn = "*"
 tifffile = "<2023.7"
 umap-learn = "*"
 zarr = "<3"
-numcodecs = "*" # = "<0.12"  # ensuring compatibility with Zarr2
-svglib = "*"
-pypdf2 = "*"
-imagecodecs = "*"  # MIBI data fails to be read without this
-opencv-python = "4.8.*"  # ensuring PyQT5 build
+numcodecs = "<0.12"     # Zarr2 compatibility
+imagecodecs = "*"       # required for reading MIBI/compressed TIFF data
+opencv-python-headless = ">=4.8,<4.9"  # headless build; no Qt dependency
+
+# --- web review UI (--web-review) ---
+fastapi = "*"
+uvicorn = {extras = ["standard"], version = "*"}
+pydantic = ">=2.0"
 
 [tool.poetry.scripts]
 cylinter = "cylinter.cylinter:main"

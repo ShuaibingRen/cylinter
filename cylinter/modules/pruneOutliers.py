@@ -2,367 +2,250 @@ import os
 import sys
 import yaml
 import logging
+import math
 
 import numpy as np
 import pandas as pd
-import math
 
 from natsort import natsorted
 
-import napari
-from magicgui import magicgui
-
 from sklearn.preprocessing import MinMaxScaler
 
-import seaborn as sns
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib.backends.qt_compat import QtWidgets
-from matplotlib.backends.backend_qt5agg import (
-    FigureCanvas, NavigationToolbar2QT as NavigationToolbar
-)
-
-from qtpy.QtCore import QTimer
-
 
 from ..utils import (
-    input_check, read_markers, marker_channel_number, sort_qc_report, 
-    single_channel_pyramid, get_filepath, reorganize_dfcolumns
+    ModuleResult, input_check, read_markers, reorganize_dfcolumns,
+    sort_qc_report
 )
-
-import matplotlib
-matplotlib.use('qtagg')  # avoiding segfaults
-
+from ..report_builder import ReportBuilder
 
 logger = logging.getLogger(__name__)
 
-arbitrary_selection_toggle = False
-arbitrary_marker_idx = None
-marker_index = 1
-lowerCutoff = 0.0
-upperCutoff = 100.0
-dfTest = None
+# 默认百分位截断值
+DEFAULT_PERCENTILES = [1.0, 99.0]
 
 
-def keys_before_key(dictionary, abx_channels, target_channel):
-    
-    keys = sorted(dictionary.keys(), key=lambda x: abx_channels.index(x))
-    index = keys.index(target_channel)
-    subset_dict = {
-        key: dictionary[key] for key in keys[:index] if key in dictionary
-    }
-    
-    return subset_dict
+def compute(data, self, config):
+    """对每个抗体通道使用固定百分位截断 [1.0, 99.0]，支持通过 Override_Config 自定义。
 
+    Args:
+        data: pd.DataFrame，包含所有样本和通道的数据
+        self: QC 实例，包含 markersToExclude、counterstainChannel 等配置
+        config: Config 实例
 
-def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_widget,percentiles_layout, arbitrary_widget, arbitrary_layout, plot_widget, plot_layout, pruning_dir, plot_dir, qc_report, report_path):
-    
+    Returns:
+        ModuleResult，其中：
+            params: {channel_name: [lower_percentile, upper_percentile], ...}
+            review_data: {channel_name: {per_sample_histograms, scatter_data, cell_counts}, ...}
+    """
     check, markers_filepath = input_check(self)
 
-    # read marker metadata
-    markers, abx_channels = read_markers( 
+    # 读取 marker 元数据
+    markers, abx_channels = read_markers(
         markers_filepath=markers_filepath,
         counterstain_channel=self.counterstainChannel,
-        markers_to_exclude=self.markersToExclude, data=None
-    ) 
-
-    napari.utils.notifications.show_info(f'Viewing data for marker {channel}')
-    
-    # clear existing channels from Napari window if they exist
-    viewer.layers.clear()
-
-    ###########################################################################
-    # plot raw signal distributions
-
-    hist_facet = (
-        dfTrim[['Sample', 'Condition', 'Area'] + [channel]]
-        .sample(frac=1.0)
-        .melt(id_vars=['Sample', 'Condition', 'Area'],
-              var_name='channel', value_name='signal')
+        markers_to_exclude=self.markersToExclude,
+        data=None
     )
 
-    # naturally sort hist_facet by sample
-    hist_facet['Sample'] = pd.Categorical(
-        hist_facet['Sample'], ordered=True,
-        categories=natsorted(hist_facet['Sample'].unique()))
-    hist_facet.sort_values('Sample', inplace=True)
-    hist_facet['Sample'] = hist_facet['Sample'].astype('str')
+    # 读取 QC report
+    report_path = os.path.join(self.outDir, 'cylinter_report.yml')
+    try:
+        qc_report = yaml.safe_load(open(report_path))
+        if qc_report is None:
+            qc_report = {}
+        if ('pruneOutliers' not in qc_report
+                or qc_report['pruneOutliers'] is None):
+            qc_report['pruneOutliers'] = {}
+    except Exception:
+        qc_report = {'pruneOutliers': {}}
 
-    # create column for facet labels
-    hist_facet['for_plot'] = (
-        hist_facet['Sample'] + ', ' + hist_facet['Condition']
-    )
+    # 尝试加载 Override 参数
+    overrides = {}
+    try:
+        if hasattr(config, 'overrides') and config.overrides is not None:
+            overrides = config.overrides.get_module_overrides('pruneOutliers')
+    except Exception:
+        pass
 
-    # plot raw facets
-    col_wrap = 5
-    sns.set_style('white')
+    params = {}
+    review_data = {}
+    samples = natsorted(data['Sample'].unique())
 
-    plt.close('all')
-    
-    g_raw = sns.FacetGrid(
-        hist_facet, col='for_plot', col_wrap=col_wrap, height=1.27,
-        aspect=(1.27 / 1.27), sharex=True, sharey=False
-    )
-
-    # use hexbins for plotting
-    if self.hexbins:
-        g_raw.map(
-            plt.hexbin, 'signal', 'Area', gridsize=self.hexbinGridSize,
-            linewidths=0.02, color='dimgrey'
-        )
-
-    # use scatter points for plotting
-    else:
-        g_raw.map(
-            plt.scatter, 'signal', 'Area', s=0.05, linewidths=0.0, color='k'
-        )
-
-    g_raw.set_titles(
-        col_template="{col_name}", fontweight='bold',
-        size=np.log(650 / len(g_raw.axes.flatten())), pad=0.0
-    )
-
-    for ax in g_raw.axes.flatten():
-        ax.tick_params(axis='both', which='major', labelsize=5.0, pad=-2)
-
-        ax.set_xticks([])
-        ax.set_yticks([])
-
-        ax.xaxis.label.set_size(np.log(750 / len(g_raw.axes.flatten())))
-        ax.yaxis.label.set_size(np.log(750 / len(g_raw.axes.flatten())))
-
-        ax.xaxis.labelpad = 1.0
-        ax.yaxis.labelpad = 1.0
-
-        if self.hexbins:
-            ax.spines['left'].set_visible(False)
-            ax.spines['bottom'].set_visible(False)
+    for channel in abx_channels:
+        # 确定百分位截断值：Override > QC Report > 默认值
+        if channel in overrides:
+            override_val = overrides[channel]
+            if isinstance(override_val, (list, tuple)) and len(override_val) == 2:
+                lower_pct, upper_pct = float(override_val[0]), float(override_val[1])
+            else:
+                lower_pct, upper_pct = DEFAULT_PERCENTILES
+        elif channel in qc_report.get('pruneOutliers', {}):
+            try:
+                existing = qc_report['pruneOutliers'][channel]
+                if (existing is not None
+                        and isinstance(existing, (list, tuple))
+                        and len(existing) == 2
+                        and existing[0] is not None
+                        and existing[1] is not None):
+                    lower_pct, upper_pct = float(existing[0]), float(existing[1])
+                else:
+                    lower_pct, upper_pct = DEFAULT_PERCENTILES
+            except (TypeError, ValueError, IndexError):
+                lower_pct, upper_pct = DEFAULT_PERCENTILES
         else:
-            ax.spines['left'].set_linewidth(0.1)
-            ax.spines['bottom'].set_linewidth(0.1)
+            lower_pct, upper_pct = DEFAULT_PERCENTILES
 
-    # linear interpol. (between 1 and 30 rows at col_wrap = 5 plots/row)
-    # for top/bottom subplot adjustment
-    pad = (
-        1 + (math.ceil(len(g_raw.axes.flatten()) / col_wrap) - 1) * 
-        (10 - 1) / (30 - 1)
+        params[channel] = [lower_pct, upper_pct]
+
+        # 收集审查数据（每个通道、每个样本的统计信息）
+        channel_review = {}
+        for sample in samples:
+            sample_data = data[data['Sample'] == sample]
+            signal_values = sample_data[channel].values
+            area_values = sample_data['Area'].values if 'Area' in sample_data.columns else None
+
+            # 计算实际截断值
+            if len(signal_values) > 0:
+                lower_val = np.percentile(signal_values, lower_pct)
+                upper_val = np.percentile(signal_values, upper_pct)
+            else:
+                lower_val = 0.0
+                upper_val = 0.0
+
+            channel_review[sample] = {
+                'signal_values': signal_values,
+                'area_values': area_values,
+                'lower_cutoff_value': lower_val,
+                'upper_cutoff_value': upper_val,
+                'total_cells': len(signal_values),
+                'condition': sample_data['Condition'].iloc[0] if len(sample_data) > 0 and 'Condition' in sample_data.columns else '',
+            }
+
+        review_data[channel] = channel_review
+
+    return ModuleResult(
+        params=params,
+        review_data=review_data,
+        metadata={'abx_channels': abx_channels}
     )
 
-    plt.tight_layout(pad=pad)
-    plt.subplots_adjust(left=0.04, right=0.98, hspace=0.8, wspace=0.3)
-    
-    # save raw figure dimensions to apply to 
-    # trimmed figure in "next_channel" function below
-    fig_size_inches = g_raw.fig.get_size_inches()  
-    
-    plt.savefig(
-        os.path.join(plot_dir, f'{channel}_raw.png'), 
-        dpi=600, bbox_inches='tight'
+
+def apply(data, params, self, config):
+    """按通道顺序依次应用百分位截断，每个通道截断后使用 MinMaxScaler 重新缩放残余信号至 [0, 1]。
+
+    处理逻辑与原始交互模式一致：
+    1. 对每个通道，遍历所有样本
+    2. 计算该样本中该通道的百分位截断值
+    3. 移除超出截断范围的细胞
+    4. 使用 MinMaxScaler 将残余信号缩放至 [0, 1]
+    5. 处理完一个通道后，再处理下一个通道
+
+    Args:
+        data: pd.DataFrame，输入数据
+        params: dict，{channel_name: [lower_percentile, upper_percentile], ...}
+        self: QC 实例
+        config: Config 实例
+
+    Returns:
+        pd.DataFrame，处理后的数据
+    """
+    check, markers_filepath = input_check(self)
+
+    # 读取 marker 元数据
+    markers, abx_channels = read_markers(
+        markers_filepath=markers_filepath,
+        counterstain_channel=self.counterstainChannel,
+        markers_to_exclude=self.markersToExclude,
+        data=None
     )
 
-    # remove plot_widget and layout attributes from Napari viewer if they exist
-    if not initial_callback:
-        viewer.window.remove_dock_widget(plot_widget)
+    # 读取 QC report 并更新
+    report_path = os.path.join(self.outDir, 'cylinter_report.yml')
+    try:
+        qc_report = yaml.safe_load(open(report_path))
+        if qc_report is None:
+            qc_report = {}
+    except Exception:
+        qc_report = {}
 
-        count = plot_layout.count()
-        for i in range(count - 1, -1, -1):
-            item = plot_layout.itemAt(i)
-            widget = item.widget()
-            if widget:
-                widget.setParent(None)
-    
-    # add raw FacetGrid object to a blank canvas
-    raw_canvas = FigureCanvas(g_raw.fig)
+    if 'pruneOutliers' not in qc_report:
+        qc_report['pruneOutliers'] = {}
 
-    # add navigation tool bar and figure canvas to widget
-    plot_layout.addWidget(NavigationToolbar(raw_canvas, plot_widget))
-    plot_layout.addWidget(raw_canvas)
-
-    ###########################################################################
-    
-    @magicgui(
-        layout='vertical', 
-        call_button='Apply Cutoffs and Move to Next Marker -->'
-    )
-    def next_channel(channel, fig_size_inches):
-
-        global lowerCutoff
-        global upperCutoff
-        
-        global arbitrary_selection_toggle
-        global marker_index
-
-        global dfTest
-
-        # store cutoffs in QC report
+    # 将参数写入 QC Report
+    for channel, cutoffs in params.items():
         qc_report['pruneOutliers'][channel] = [
-            float(lowerCutoff), float(upperCutoff)
+            float(cutoffs[0]), float(cutoffs[1])
         ]
-        
-        # sort and dump updated qc_report to YAML file
-        qc_report_sorted = sort_qc_report(
-            qc_report, module='pruneOutliers', order=abx_channels
-        )
-        f = open(report_path, 'w')
+
+    # 排序并写入 QC report
+    qc_report_sorted = sort_qc_report(
+        qc_report, module='pruneOutliers', order=abx_channels
+    )
+    with open(report_path, 'w') as f:
         yaml.dump(qc_report_sorted, f, sort_keys=False, allow_unicode=False)
 
-        napari.utils.notifications.show_info(
-            f'Sliders updated to ({lowerCutoff:.3f}, {upperCutoff:.3f})'
-        )
-        print()
-        
-        # restore default slider values
-        lowerCutoff = 0.0  
-        upperCutoff = 100.0
+    # 创建 pruning 输出目录
+    pruning_dir = os.path.join(self.outDir, 'pruning')
+    if not os.path.exists(pruning_dir):
+        os.makedirs(pruning_dir)
 
-        # raw plot has already been closed in percentile_selector,
-        # so the current figure is the trimmed version.
+    # 按通道顺序依次应用截断和缩放
+    data = data.copy()
 
-        # ensure raw and trimmed figures have the same dimensions 
-        fig_width, fig_height = fig_size_inches
-        plt.gcf().set_size_inches(fig_width, fig_height)
-        
-        plt.savefig(
-            os.path.join(plot_dir, f'{channel}_trimmed.png'), 
-            dpi=600, bbox_inches='tight'
-        )
-        
-        # go to next sample
-        try:
-            if arbitrary_selection_toggle:
-                marker_index = arbitrary_marker_idx + 1
+    for channel in abx_channels:
+        if channel not in params:
+            continue
 
-            channel = abx_channels[marker_index]
+        lower_pct, upper_pct = params[channel]
 
-            # update dfTrim to dfTest
-            if dfTest is not None:
-                dfTest.to_parquet(os.path.join(pruning_dir, 'dfTrim.parquet'))
-            
-            # read trimmed dataframe
-            dfTrim = pd.read_parquet(
-                os.path.join(pruning_dir, 'dfTrim.parquet')
+        if lower_pct == 0.0 and upper_pct == 100.0:
+            logger.info(f'All data points selected for {channel} channel')
+        else:
+            logger.info(
+                f'Applying percentile cutoffs ({lower_pct:.3f}, '
+                f'{upper_pct:.3f}) to {channel} channel.'
             )
 
-            # restore dfTest back to None before running next marker 
-            dfTest = None
-            
-            initial_callback = False
-            callback(
-                self, viewer, channel, dfTrim, data, initial_callback,
-                percentiles_widget, percentiles_layout, arbitrary_widget,
-                arbitrary_layout, plot_widget, plot_layout, pruning_dir, 
-                plot_dir, qc_report, report_path 
+        for sample in natsorted(data['Sample'].unique()):
+            sample_channel_data = data[data['Sample'] == sample][channel]
+
+            if len(sample_channel_data) == 0:
+                continue
+
+            # 计算实际截断值
+            lower_val = np.percentile(sample_channel_data, lower_pct)
+            upper_val = np.percentile(sample_channel_data, upper_pct)
+
+            # 找出超出范围的细胞索引
+            indices_to_drop = []
+
+            low_drop_idxs = sample_channel_data.index[
+                sample_channel_data < lower_val
+            ]
+            indices_to_drop.extend(low_drop_idxs)
+
+            high_drop_idxs = sample_channel_data.index[
+                sample_channel_data > upper_val
+            ]
+            indices_to_drop.extend(high_drop_idxs)
+
+            # 移除超出范围的细胞
+            data.drop(
+                labels=set(indices_to_drop), axis=0,
+                inplace=True, errors='raise'
             )
 
-            marker_index += 1
-            arbitrary_selection_toggle = False
-        
-        except IndexError:
-            logger.info('Thresholding complete!')
-            QTimer().singleShot(0, viewer.close)
-            print()
+            # 使用 MinMaxScaler 重新缩放残余信号至 [0, 1]
+            trimmed_data = data[data['Sample'] == sample][channel]
 
-    # give next_channel access to channel variable passed to callback
-    next_channel.channel.bind(channel)
-
-    # give next_channel access to fig_size_inches variable passed to callback
-    next_channel.fig_size_inches.bind(fig_size_inches)
-    
-    next_channel.native.setSizePolicy(
-        QtWidgets.QSizePolicy.Fixed,
-        QtWidgets.QSizePolicy.Fixed,
-    )
-
-    plot_layout.addWidget(next_channel.native)
-
-    ###########################################################################
-    
-    @magicgui(
-        layout='horizontal', call_button='View Outliers',
-        sample={'choices': list(natsorted(data['Sample'].unique())), 
-                'label': 'Sample'}
-    )
-    def sample_selector(sample: str, channel):
-
-        return sample, channel
-    
-    # give sample_selector access to channel variable passed to callback
-    sample_selector.channel.bind(channel)
-
-    sample_selector.native.setSizePolicy(
-        QtWidgets.QSizePolicy.Fixed,
-        QtWidgets.QSizePolicy.Fixed,
-    )
-
-    ###########################################################################
-    @magicgui(
-        layout='vertical',
-        call_button=f'Check {channel} Cutoffs',
-        lower_cutoff={'widget_type': 'FloatSlider', 'max': 100.0,
-                      'label': 'Lower Percentile'},
-        upper_cutoff={'widget_type': 'FloatSlider', 'max': 100.0,
-                      'label': 'Upper Percentile'},
-    )
-    def percentile_selector(lower_cutoff: float = 0.0, 
-                            upper_cutoff: float = 100.0):
-        
-        global total_low_idxs
-        global total_high_idxs
-        
-        global dfTest
-        
-        global lowerCutoff
-        global upperCutoff
-
-        lowerCutoff = lower_cutoff
-        upperCutoff = upper_cutoff
-
-        if not lowerCutoff > upperCutoff:
-
-            # avoid RuntimeWarning: More than 20 figures have been opened.
-            # while keeping event loop running.
-            plt.close()
-            
-            ###################################################################
-            # plot trimmed signal distributions
-
-            # create a copy of dfTrim for testing cutoffs
-            dfTest = dfTrim.copy()
-
-            # create lists of indices removed according
-            # to lower and upper cutoffs (used for data viz in Napari)
-            total_low_idxs = []
-            total_high_idxs = []
-
-            # apply current percentile cutoffs to individual samples
-            for sample in natsorted(dfTest['Sample'].unique()):
-
-                # drop cells < lower cutoff and > than upper cutoff
-                indices_to_drop = []
-
-                sample_channel_data = dfTest[
-                    dfTest['Sample'] == sample][channel]
-
-                low_drop_idxs = sample_channel_data.index[
-                    sample_channel_data < np.percentile(
-                        sample_channel_data, lower_cutoff)]
-                indices_to_drop.extend(low_drop_idxs)
-
-                high_drop_idxs = sample_channel_data.index[
-                    sample_channel_data > np.percentile(
-                        sample_channel_data, upper_cutoff)]
-                indices_to_drop.extend(high_drop_idxs)
-
-                dfTest.drop(
-                    labels=set(indices_to_drop), axis=0, 
-                    inplace=True, errors='raise'
-                )
-
-                # rescale residual signal intensities
-                trimmed_data = dfTest[dfTest['Sample'] == sample][channel]
-
+            if len(trimmed_data) > 0:
                 scaler = (
                     MinMaxScaler(feature_range=(0, 1), copy=True)
-                    .fit(trimmed_data.values.reshape(-1, 1)))
+                    .fit(trimmed_data.values.reshape(-1, 1))
+                )
                 rescaled_data = scaler.transform(
                     trimmed_data.values.reshape(-1, 1)
                 )
@@ -370,662 +253,249 @@ def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_
                     data=rescaled_data, index=trimmed_data.index
                 ).rename(columns={0: channel})
 
-                # update residual signal intensities
-                dfTest.update(rescaled_data)
+                data.update(rescaled_data)
 
-                # update lists of total indices
-                total_low_idxs.extend(low_drop_idxs)
-                total_high_idxs.extend(high_drop_idxs)
+    return data
 
-            # melt trimmed and rescaled dfTest
-            dfTest_channel = dfTest[
-                ['Sample', 'Condition', 'Area'] + [channel]].copy()
-            hist_facet = (
-                dfTest_channel
-                .sample(frac=1.0)
-                .melt(id_vars=['Sample', 'Condition', 'Area'],
-                      var_name='channel', value_name='signal')
-            )
 
-            # naturally sort hist_facet by sample
-            hist_facet['Sample'] = pd.Categorical(
-                hist_facet['Sample'], ordered=True,
-                categories=natsorted(hist_facet['Sample'].unique()))
-            hist_facet.sort_values('Sample', inplace=True)
-            hist_facet['Sample'] = hist_facet['Sample'].astype('str')
+def generate_report(review_data, params, report_dir, report_builder=None):
+    """生成包含每个通道/样本的信号强度分布直方图（标注截断线）、
+    截断前后细胞数量和比例、信号强度 vs 面积散点图的 HTML 报告。
 
-            # create column for facet labels
-            hist_facet['for_plot'] = (
-                hist_facet['Sample'] + ', ' + hist_facet['Condition']
-            )
-            
-            sns.set_style('white')
+    Args:
+        review_data: compute 返回的 review_data
+        params: dict，{channel_name: [lower_percentile, upper_percentile], ...}
+        report_dir: 报告输出目录
+        report_builder: ReportBuilder 实例（可选）
 
-            # plot trimmed facets
-            g_trimmed = sns.FacetGrid(
-                hist_facet, col='for_plot', col_wrap=col_wrap,
-                height=1.27, aspect=(1.27 / 1.27), sharex=True, sharey=False
-            )
-
-            # use hexbins for plotting
-            if self.hexbins:
-                g_trimmed.map(
-                    plt.hexbin, 'signal', 'Area', gridsize=self.hexbinGridSize,
-                    linewidths=0.02, color='dimgrey'
-                )
-
-            # use scatter plots for plotting
-            else:
-                g_trimmed.map(
-                    plt.scatter, 'signal', 'Area', s=0.05, 
-                    linewidths=0.0, color='k'
-                )
-
-            g_trimmed.set_titles(
-                col_template="{col_name}", fontweight='bold',
-                size=np.log(650 / len(g_trimmed.axes.flatten())), pad=0.0)
-
-            for ax in g_trimmed.axes.flatten():
-                ax.tick_params(
-                    axis='both', which='major', labelsize=5.0, pad=-2
-                )
-
-                ax.set_xticks([])
-                ax.set_yticks([])
-
-                ax.xaxis.label.set_size(
-                    np.log(750 / len(g_trimmed.axes.flatten()))
-                )
-                ax.yaxis.label.set_size(
-                    np.log(750 / len(g_trimmed.axes.flatten()))
-                )
-
-                ax.xaxis.labelpad = 1.0
-                ax.yaxis.labelpad = 1.0
-
-                if self.hexbins:
-                    ax.spines['left'].set_visible(False)
-                    ax.spines['bottom'].set_visible(False)
-                else:
-                    ax.spines['left'].set_linewidth(0.1)
-                    ax.spines['bottom'].set_linewidth(0.1)
-
-                # linear interpol. (between 1 and 30 rows at 5 plots/row)
-                # for top/bottom subplot adjustment
-                pad = (
-                    1 + (math.ceil(len(g_trimmed.axes.flatten()) / col_wrap) 
-                         - 1) *
-                    (10 - 1) / (30 - 1)
-                )
-
-                plt.tight_layout(pad=pad)
-                plt.subplots_adjust(
-                    left=0.04, right=0.98, hspace=0.8, wspace=0.3
-                )
-            
-            # remove old widgets from plot_layout
-            count = plot_layout.count()
-            # print('widget children:', plot_widget.children())
-            
-            for i in range(count - 1, -1, -1):
-                item = plot_layout.itemAt(i)
-                widget = item.widget()
-                if widget:
-                    widget.setParent(None)
-
-            # add updated plot widgets to plot_layout
-            trimmed_canvas = FigureCanvas(g_trimmed.fig)
-
-            # add navigation tool bar and figure canvas to widget
-            plot_layout.addWidget(
-                NavigationToolbar(trimmed_canvas, plot_widget)
-            )
-            plot_layout.addWidget(trimmed_canvas)
-            
-            # add sample_selector and next_channel button to plot_layout 
-            plot_layout.addWidget(sample_selector.native)
-            plot_layout.addWidget(next_channel.native)
-
-        else:
-            print()
-            napari.utils.notifications.show_warning(
-                'lowerCutoff must be less than upperCutoff (red).'
-            )
-            pass
-    ###########################################################################
-    
-    @sample_selector.called.connect
-    def view_points(value: str):
-
-        sample = value[0]
-        ch = value[1]
-        
-        channel_number = marker_channel_number(self, markers, ch)
-
-        if sample in dfTrim['Sample'].unique():
-
-            # remove existing layers
-            for i in reversed(range(len(viewer.layers))):
-                viewer.layers.pop(i)
-
-            # add DNA1 image to Napari viewer
-            file_path = get_filepath(self, check, sample, 'TIF')
-            channel_number = marker_channel_number(
-                self, markers, self.counterstainChannel
-            )
-            dna, min, max = single_channel_pyramid(
-                file_path, channel=channel_number
-            )
-            viewer.add_image(
-                dna, rgb=False, opacity=1.0, name=self.counterstainChannel,
-                contrast_limits=(min, max)
-            )
-
-            # read antibody channel
-            file_path = get_filepath(self, check, sample, 'TIF')
-            channel_number = marker_channel_number(self, markers, ch)
-            channel, min, max = single_channel_pyramid(
-                file_path, channel=channel_number
-            )
-            viewer.add_image(
-                channel, rgb=False, blending='additive', colormap='green',
-                visible=False, name=ch, contrast_limits=(min, max)
-            )
-
-            # read segmentation outlines
-            file_path = get_filepath(self, check, sample, 'SEG')
-            seg, min, max = single_channel_pyramid(file_path, channel=0)
-            viewer.add_image(
-                seg, rgb=False, blending='additive', opacity=1.0,
-                colormap='gray', visible=False, name='segmentation',
-                contrast_limits=(min, max)
-            )
-
-            # grab centroids of low signal intensity outliers
-            low_centroids = dfTrim[
-                ['Y_centroid', 'X_centroid']][
-                (dfTrim.index.isin(total_low_idxs)) &
-                (dfTrim['Sample'] == sample)]
-
-            # grab centroids of high signal intensity outliers
-            high_centroids = dfTrim[
-                ['Y_centroid', 'X_centroid']][
-                (dfTrim.index.isin(total_high_idxs)) &
-                (dfTrim['Sample'] == sample)]
-
-            viewer.add_points(
-                low_centroids, name='low centroids', properties=None,
-                face_color='magenta', border_color='k',
-                border_width=0.0, size=8.0)
-
-            viewer.add_points(
-                high_centroids, name='high centroids', properties=None,
-                face_color='cyan', border_color='k', 
-                border_width=0.0, size=8.0
-            )
-
-            napari.utils.notifications.show_info(
-                f'Viewing outliers in sample {sample}'
-            )
-        else:
-            print()
-            napari.utils.notifications.show_warning(
-                'Sample name not in filtered data.'
-            )
-            pass
-
-    percentile_selector.native.setSizePolicy(
-        QtWidgets.QSizePolicy.Preferred,
-        QtWidgets.QSizePolicy.Fixed,
-    )
-
-    if initial_callback:  
-        percentiles_layout.addWidget(percentile_selector.native)
-    
-    ###########################################################################
-    @magicgui(
-            layout='vertical', call_button='Enter',
-            channel={'choices': abx_channels, 'label': 'Re-Start from Marker'}
+    Returns:
+        str，生成的 HTML 报告文件路径
+    """
+    if report_builder is None:
+        report_builder = ReportBuilder(
+            report_dir=report_dir, module_name='pruneOutliers'
         )
-    def channel_selector(channel: str):
 
-        return channel
+    # 添加参数摘要表格
+    param_table = {}
+    for channel, cutoffs in params.items():
+        param_table[channel] = f'[{cutoffs[0]:.2f}, {cutoffs[1]:.2f}]'
+    report_builder.add_parameter_table(param_table)
 
-    channel_selector.native.setSizePolicy(
-        QtWidgets.QSizePolicy.Fixed,
-        QtWidgets.QSizePolicy.Fixed
-    )
-    
-    if initial_callback:  
-        arbitrary_layout.addWidget(channel_selector.native)
+    # 为每个通道生成报告章节
+    for channel in params.keys():
+        if channel not in review_data:
+            continue
 
-    @channel_selector.called.connect
-    def channel_callback(value: str):
+        channel_data = review_data[channel]
+        samples = natsorted(channel_data.keys())
+        lower_pct, upper_pct = params[channel]
 
-        print()
+        # 构建截断统计摘要
+        stats_rows = []
+        for sample in samples:
+            sd = channel_data[sample]
+            total = sd['total_cells']
+            lower_val = sd['lower_cutoff_value']
+            upper_val = sd['upper_cutoff_value']
+            signal = sd['signal_values']
 
-        global arbitrary_selection_toggle
-        global arbitrary_marker_idx
-        global marker_index
-        
-        channel = value
+            if total > 0:
+                removed_low = int(np.sum(signal < lower_val))
+                removed_high = int(np.sum(signal > upper_val))
+                removed_total = removed_low + removed_high
+                retained = total - removed_total
+                pct_retained = (retained / total) * 100
+            else:
+                removed_total = 0
+                retained = 0
+                pct_retained = 0.0
 
-        if channel in abx_channels:
-        
-            dfTrim = data.copy()
+            stats_rows.append(
+                f'{sample}: {total} → {retained} '
+                f'({pct_retained:.1f}% retained, '
+                f'{removed_total} removed)'
+            )
 
-            if channel in qc_report['pruneOutliers'].keys():
+        stats_content = '<br>'.join(stats_rows)
 
-                # apply subset of cutoffs to dfTrim
-                subset_dict = keys_before_key(
-                    qc_report['pruneOutliers'], abx_channels, channel
+        # 生成直方图（每个样本一个子图）
+        n_samples = len(samples)
+        if n_samples == 0:
+            continue
+
+        col_wrap = min(5, n_samples)
+        n_rows = math.ceil(n_samples / col_wrap)
+
+        fig_hist, axes_hist = plt.subplots(
+            n_rows, col_wrap,
+            figsize=(3.5 * col_wrap, 3.0 * n_rows),
+            squeeze=False
+        )
+
+        for idx, sample in enumerate(samples):
+            row = idx // col_wrap
+            col = idx % col_wrap
+            ax = axes_hist[row, col]
+
+            sd = channel_data[sample]
+            signal = sd['signal_values']
+            lower_val = sd['lower_cutoff_value']
+            upper_val = sd['upper_cutoff_value']
+            condition = sd.get('condition', '')
+
+            if len(signal) > 0:
+                ax.hist(
+                    signal, bins=50, density=False,
+                    color='grey', ec='none', alpha=0.75,
+                    histtype='stepfilled'
                 )
-                
-                if subset_dict:
-                    for ch, (lower_cutoff, 
-                             upper_cutoff) in subset_dict.items():
-                        
-                        for sample in natsorted(dfTrim['Sample'].unique()):
+                ax.axvline(x=lower_val, c='b', linewidth=1.5,
+                           linestyle='--', label=f'low={lower_val:.4f}')
+                ax.axvline(x=upper_val, c='r', linewidth=1.5,
+                           linestyle='--', label=f'high={upper_val:.4f}')
 
-                            sample_channel_data = dfTrim[
-                                dfTrim['Sample'] == sample][ch]
+            title = f'{sample}'
+            if condition:
+                title += f', {condition}'
+            ax.set_title(title, fontsize=7, fontweight='bold', pad=2)
+            ax.tick_params(axis='both', which='major', labelsize=5, pad=-2)
+            ax.set_xlabel('Signal', fontsize=6, labelpad=1)
+            ax.set_ylabel('Count', fontsize=6, labelpad=1)
 
-                            # drop cells < lower cutoff and > than upper cutoff
-                            indices_to_drop = []
+        # 隐藏多余的子图
+        for idx in range(n_samples, n_rows * col_wrap):
+            row = idx // col_wrap
+            col = idx % col_wrap
+            axes_hist[row, col].set_visible(False)
 
-                            indices_to_drop.extend(
-                                sample_channel_data.index[
-                                    sample_channel_data < np.percentile(
-                                        sample_channel_data,
-                                        qc_report['pruneOutliers'][ch][0])])
+        fig_hist.suptitle(
+            f'{channel} - Signal Intensity Histograms '
+            f'(percentiles: [{lower_pct:.1f}, {upper_pct:.1f}])',
+            fontsize=10, fontweight='bold'
+        )
+        fig_hist.tight_layout(rect=[0, 0, 1, 0.95])
 
-                            indices_to_drop.extend(
-                                sample_channel_data.index[
-                                    sample_channel_data > np.percentile(
-                                        sample_channel_data,
-                                        qc_report['pruneOutliers'][ch][1])])
+        # 生成散点图（信号强度 vs 面积）
+        figures = [fig_hist]
 
-                            dfTrim.drop(
-                                labels=set(indices_to_drop), axis=0,
-                                inplace=True, errors='raise'
-                            )
+        # 检查是否有面积数据
+        has_area = any(
+            channel_data[s].get('area_values') is not None
+            and len(channel_data[s]['area_values']) > 0
+            for s in samples
+        )
 
-                            # rescale pruned antibody signal intensities
-                            trimmed_data = dfTrim[
-                                dfTrim['Sample'] == sample][ch]
+        if has_area:
+            fig_scatter, axes_scatter = plt.subplots(
+                n_rows, col_wrap,
+                figsize=(3.5 * col_wrap, 3.0 * n_rows),
+                squeeze=False
+            )
 
-                            scaler = (
-                                MinMaxScaler(feature_range=(0, 1), copy=True)
-                                .fit(trimmed_data.values.reshape(-1, 1)))
-                            rescaled_data = scaler.transform(
-                                trimmed_data.values.reshape(-1, 1))
-                            rescaled_data = pd.DataFrame(
-                                data=rescaled_data, index=trimmed_data.index,
-                            ).rename(columns={0: ch})
+            for idx, sample in enumerate(samples):
+                row = idx // col_wrap
+                col = idx % col_wrap
+                ax = axes_scatter[row, col]
 
-                            dfTrim.update(rescaled_data)
-                else:
-                    # select the first marker to pass to the callback function
-                    channel = abx_channels[0]
-                    
-                    # rescale first channel's signal intensities 0-1 per sample
-                    for sample in natsorted(dfTrim['Sample'].unique()):
-                        raw_channel_data = dfTrim[
-                            dfTrim['Sample'] == sample][channel]
-                        scaler = (
-                            MinMaxScaler(feature_range=(0, 1), copy=True)
-                            .fit(raw_channel_data.values.reshape(-1, 1)))
-                        rescaled_data = scaler.transform(
-                            raw_channel_data.values.reshape(-1, 1)
+                sd = channel_data[sample]
+                signal = sd['signal_values']
+                area = sd['area_values']
+                condition = sd.get('condition', '')
+
+                if area is not None and len(signal) > 0 and len(area) > 0:
+                    # 采样以避免过多数据点
+                    max_points = 5000
+                    if len(signal) > max_points:
+                        idx_sample = np.random.choice(
+                            len(signal), max_points, replace=False
                         )
-                        rescaled_data = pd.DataFrame(
-                            data=rescaled_data, index=raw_channel_data.index
-                        ).rename(columns={0: channel})
-                        dfTrim.update(rescaled_data)
-                
-                dfTrim.to_parquet(os.path.join(pruning_dir, 'dfTrim.parquet'))
-                
-                initial_callback = False
-                callback(
-                    self, viewer, channel, dfTrim, data, initial_callback,
-                    percentiles_widget, percentiles_layout, arbitrary_widget,
-                    arbitrary_layout, plot_widget, plot_layout, pruning_dir,
-                    plot_dir, qc_report, report_path
-                )
+                        signal_plot = signal[idx_sample]
+                        area_plot = area[idx_sample]
+                    else:
+                        signal_plot = signal
+                        area_plot = area
 
-                arbitrary_selection_toggle = True
-                arbitrary_marker_idx = abx_channels.index(channel)
-            
-            else:
-                print()
-                napari.utils.notifications.show_info(
-                    f'Cutoffs for {channel} have not been defined yet.'
-                )
+                    ax.scatter(
+                        signal_plot, area_plot,
+                        s=0.3, alpha=0.3, c='k', linewidths=0
+                    )
 
-        else:
-            napari.utils.notifications.show_warning(
-                'Marker name not in filtered data.'
+                title = f'{sample}'
+                if condition:
+                    title += f', {condition}'
+                ax.set_title(title, fontsize=7, fontweight='bold', pad=2)
+                ax.tick_params(axis='both', which='major', labelsize=5, pad=-2)
+                ax.set_xlabel('Signal', fontsize=6, labelpad=1)
+                ax.set_ylabel('Area', fontsize=6, labelpad=1)
+
+            # 隐藏多余的子图
+            for idx in range(n_samples, n_rows * col_wrap):
+                row = idx // col_wrap
+                col = idx % col_wrap
+                axes_scatter[row, col].set_visible(False)
+
+            fig_scatter.suptitle(
+                f'{channel} - Signal Intensity vs Area',
+                fontsize=10, fontweight='bold'
             )
+            fig_scatter.tight_layout(rect=[0, 0, 1, 0.95])
+            figures.append(fig_scatter)
 
-    ###########################################################################
-    
-    # delete and re-add percentile_selector to percentiles_layout if it exists 
-    # so percentiles_widget appears above plot_widget in Napari
-    # and has (0, 100) defaults
-    if not initial_callback:
-        
-        count = percentiles_layout.count()
-        for i in range(count - 1, -1, -1):
-            item = percentiles_layout.itemAt(i)
-            widget = item.widget()
-            if widget:
-                widget.setParent(None)
-        
-        viewer.window.remove_dock_widget(percentiles_widget)
-        percentiles_layout.addWidget(percentile_selector.native)
-        viewer.window.add_dock_widget(
-            percentiles_widget, name='Select Percentile Cutoffs', area='right'
+        report_builder.add_section(
+            title=f'Channel: {channel}',
+            content=f'<p>Percentile cutoffs: [{lower_pct:.2f}, {upper_pct:.2f}]</p>'
+                    f'<p><strong>Cell counts (before → after truncation):</strong><br>'
+                    f'{stats_content}</p>',
+            figures=figures
         )
 
-    # dock (or re-dock) plot_widget to Napari window 
-    viewer.window.add_dock_widget(
-        plot_widget, name=f'{channel} Intensity vs. Segmentation Area',
-        area='right'
-    )
-
-    # remove and re-dock arbitrary_widget if it exists 
-    # so plot_widget appears above arbitrary_widget in Napari window
-    if not initial_callback:
-        viewer.window.remove_dock_widget(arbitrary_widget)
-        viewer.window.add_dock_widget(
-            arbitrary_widget, name='Re-define Cutoff Series', area='right'
-        )
+    return report_builder.build()
 
 
+# 顶层入口函数
 def pruneOutliers(data, self, args):
+    """pruneOutliers 模块入口函数。
 
-    global marker_index
-    
+    内部调用 compute → apply → generate_report。
+
+    Args:
+        data: pd.DataFrame，输入数据
+        self: QC 实例
+        args: Config 实例
+
+    Returns:
+        pd.DataFrame，处理后的数据
+    """
     print()
 
     check, markers_filepath = input_check(self)
 
-    # read marker metadata
-    markers, abx_channels = read_markers( 
+    # 读取 marker 元数据
+    markers, abx_channels = read_markers(
         markers_filepath=markers_filepath,
         counterstain_channel=self.counterstainChannel,
-        markers_to_exclude=self.markersToExclude, data=None
+        markers_to_exclude=self.markersToExclude,
+        data=None
     )
 
-    # create pruning directory if it doesn't already exist
-    pruning_dir = os.path.join(self.outDir, 'pruning')
-    if not os.path.exists(pruning_dir):
-        os.mkdir(pruning_dir)
+    # 1. compute：计算百分位截断参数
+    result = compute(data, self, args)
 
-    # create directory to save raw and trimmed intensity distributions
-    # if it doesn't already exist
-    plot_dir = os.path.join(pruning_dir, 'plots')
-    if not os.path.exists(plot_dir):
-        os.mkdir(plot_dir)
+    # 2. apply：按通道顺序依次应用截断和缩放
+    data = apply(data, result.params, self, args)
 
-    # read QC report
-    report_path = os.path.join(self.outDir, 'cylinter_report.yml')
+    # 3. generate_report：生成 HTML 审查报告
+    report_dir = os.path.join(self.outDir, 'reports')
     try:
-        qc_report = yaml.safe_load(open(report_path))
-        reload_report = False
-        if qc_report is None:
-            qc_report = {}
-            reload_report = True
-        if ('pruneOutliers' not in qc_report or 
-                qc_report['pruneOutliers'] is None):
-            qc_report['pruneOutliers'] = {}
-            reload_report = True
-        if reload_report:
-            qc_report_sorted = sort_qc_report(
-                qc_report, module='pruneOutliers', order=None
-            )
-            f = open(report_path, 'w')
-            yaml.dump(
-                qc_report_sorted, f, sort_keys=False, allow_unicode=False
-            )
-            qc_report = yaml.safe_load(open(report_path))
-    except:
-        logger.info(
-            'Aborting; QC report missing from CyLinter output directory. '
-            'Re-start pipeline from aggregateData module to '
-            'initialize QC report.'
+        report_path = generate_report(
+            review_data=result.review_data,
+            params=result.params,
+            report_dir=report_dir
         )
-        sys.exit()
-    
-    # initialize Napari viewer
-    viewer = napari.Viewer(title='CyLinter')
-
-    # generate Qt widget for specifying percentile cutoffs
-    percentiles_widget = QtWidgets.QWidget()
-    percentiles_layout = QtWidgets.QVBoxLayout(percentiles_widget)
-    percentiles_widget.setSizePolicy(
-        QtWidgets.QSizePolicy.Preferred,
-        QtWidgets.QSizePolicy.Fixed,
-    )
-    
-    # generate Qt widget for plotting marker signal distributions
-    plot_widget = QtWidgets.QWidget()
-    plot_layout = QtWidgets.QVBoxLayout(plot_widget)
-    plot_widget.setSizePolicy(
-        QtWidgets.QSizePolicy.Preferred,
-        QtWidgets.QSizePolicy.Fixed
-    )
-    
-    # generate Qt widget for specifying arbitrary marker selections
-    arbitrary_widget = QtWidgets.QWidget()
-    arbitrary_layout = QtWidgets.QVBoxLayout(arbitrary_widget)
-    arbitrary_widget.setSizePolicy(
-        QtWidgets.QSizePolicy.Preferred,
-        QtWidgets.QSizePolicy.Fixed,
-    )
-
-    # make a copy of the dataframe for serial redaction
-    dfTrim = data.copy()
-
-    # ensure that all marker keys in QC report have valid values
-    valid_keys = []
-    for ch in abx_channels:
-        try:  
-            lowerCutoff, upperCutoff = qc_report['pruneOutliers'][ch]
-            if (isinstance(lowerCutoff, float) and 
-                    isinstance(upperCutoff, float)):
-                valid_keys.append(ch)
-        except: 
-            pass
-
-    for ch in abx_channels:
-        if ch not in valid_keys:
-            first_missing_key = ch
-            marker_index = abx_channels.index(first_missing_key) + 1
-            
-            # trim and rescale values of all pruneOutliers channels
-            # in QC report whose index is less than that of 
-            # first missing channel
-            for ch in abx_channels:
-                if abx_channels.index(ch) < abx_channels.index(
-                     first_missing_key):
-
-                    for sample in natsorted(dfTrim['Sample'].unique()):
-
-                        sample_channel_data = dfTrim[
-                            dfTrim['Sample'] == sample][ch]
-
-                        # drop cells < lower cutoff and > than upper cutoff
-                        indices_to_drop = []
-
-                        indices_to_drop.extend(
-                            sample_channel_data.index[
-                                sample_channel_data < np.percentile(
-                                    sample_channel_data,
-                                    qc_report['pruneOutliers'][ch][0])])
-
-                        indices_to_drop.extend(
-                            sample_channel_data.index[
-                                sample_channel_data > np.percentile(
-                                    sample_channel_data,
-                                    qc_report['pruneOutliers'][ch][1])])
-
-                        dfTrim.drop(
-                            labels=set(indices_to_drop), axis=0, inplace=True,
-                            errors='raise'
-                        )
-
-                        # rescale pruned antibody signal intensities
-                        trimmed_data = dfTrim[dfTrim['Sample'] == sample][ch]
-
-                        scaler = (
-                            MinMaxScaler(feature_range=(0, 1), copy=True)
-                            .fit(trimmed_data.values.reshape(-1, 1)))
-                        rescaled_data = scaler.transform(
-                            trimmed_data.values.reshape(-1, 1))
-                        rescaled_data = pd.DataFrame(
-                            data=rescaled_data, index=trimmed_data.index,
-                        ).rename(columns={0: ch})
-
-                        dfTrim.update(rescaled_data)
-
-            # save trimmed and rescaled dataframe
-            dfTrim.to_parquet(os.path.join(pruning_dir, 'dfTrim.parquet'))
-
-            viewer.window.add_dock_widget(
-                percentiles_widget, name='Select Percentile Cutoffs',
-                area='right'
-            )
-            
-            initial_callback = True
-            callback(
-                self, viewer, first_missing_key, dfTrim, data, 
-                initial_callback, percentiles_widget, percentiles_layout,
-                arbitrary_widget, arbitrary_layout, plot_widget, plot_layout,
-                pruning_dir, plot_dir, qc_report, report_path
-            )
-
-            viewer.window.add_dock_widget(
-                arbitrary_widget, name='Re-define Cutoff Series', area='right'
-            )
-            
-            viewer.scale_bar.visible = True
-            viewer.scale_bar.unit = 'um'
-
-            napari.run()
-
-            break
-            # avoids, AttributeError: 'Window' object has 
-            # no attribute '_qt_window'
-
-    ###########################################################################
-    # prune outliers and rescale 0-1 per channel per sample
-
-    for channel in abx_channels:
-
-        # check that QC report entires are valid
-        # (i.e. have not been edited, deleted, etc.)
-        try:
-            # test for missing channel keys
-            qc_report['pruneOutliers'][channel]
-
-            # test for missing thresholds 
-            lowerCutoff, upperCutoff = qc_report['pruneOutliers'][channel]
-            
-            # test for None-type thresholds, occurs when value is 
-            # deleted in QC report but value placeholder remains
-            # (i.e. hyphans in cylinter_report.yml file)
-            if lowerCutoff is None or upperCutoff is None:
-                print()
-                logger.info(
-                    f'Aborting; QC report metadata for channel {channel} '
-                    'is invalid. Removing this key from QC report; '
-                    'please re-run pruneOutliers module '
-                    'to re-curate thresholds for this channel.'
-                )
-                del qc_report['pruneOutliers'][channel]
-                f = open(report_path, 'w')
-                yaml.dump(qc_report, f, sort_keys=False, allow_unicode=False)
-                sys.exit()
-            
-        except (TypeError, KeyError, ValueError):
-            print()
-            logger.info(
-                f'Aborting; QC report metadata for channel {channel} '
-                'is invalid. Removing this key from QC report; '
-                'please re-run pruneOutliers module '
-                'to re-curate thresholds for this channel.'
-            )
-            del qc_report['pruneOutliers'][channel]
-            f = open(report_path, 'w')
-            yaml.dump(qc_report, f, sort_keys=False, allow_unicode=False)
-            sys.exit()
-
-        lowerCutoff, upperCutoff = qc_report['pruneOutliers'][channel]
-        
-        if (lowerCutoff == 0.0) and (upperCutoff == 100.0):
-            logger.info(f'All data points selected for {channel} channel')
-        else:
-            logger.info(
-                f'Applying percentile cutoffs ({lowerCutoff:.3f}, '
-                f'{upperCutoff:.3f}) to {channel} channel.'
-            )
-
-        for sample in natsorted(data['Sample'].unique()):
-
-            sample_channel_data = data[data['Sample'] == sample][channel]
-
-            # drop cells < lower cutoff and > than upper cutoff
-            indices_to_drop = []
-
-            indices_to_drop.extend(
-                sample_channel_data.index[
-                    sample_channel_data < np.percentile(
-                        sample_channel_data, lowerCutoff)])
-
-            indices_to_drop.extend(
-                sample_channel_data.index[
-                    sample_channel_data > np.percentile(
-                        sample_channel_data, upperCutoff)])
-
-            data.drop(
-                labels=set(indices_to_drop), axis=0, 
-                inplace=True, errors='raise'
-            )
-
-            # rescale trimmed antibody signal intensities
-            trimmed_data = data[data['Sample'] == sample][channel]
-
-            scaler = (
-                MinMaxScaler(feature_range=(0, 1), copy=True)
-                .fit(trimmed_data.values.reshape(-1, 1)))
-            rescaled_data = scaler.transform(
-                trimmed_data.values.reshape(-1, 1))
-            rescaled_data = pd.DataFrame(
-                data=rescaled_data, index=trimmed_data.index,
-            ).rename(columns={0: channel})
-
-            data.update(rescaled_data)
-
-    ###########################################################################
-    # prune outliers and rescale 0-1 per channel 
-    # (scale is across samples in this case)
-    
-    # for k, v in cutoffs_dict.items():
-    #     print(f'Applying percentile cutoffs to the {k} channel.')
-
-    #     marker_channel_data = data[k]
-
-    #     scaler = (
-    #         MinMaxScaler(feature_range=(0, 1), copy=True)
-    #         .fit(marker_channel_data.values.reshape(-1, 1)))
-    #     rescaled_data = scaler.transform(
-    #         marker_channel_data.values.reshape(-1, 1))
-    #     rescaled_data = pd.DataFrame(
-    #         data=rescaled_data, index=marker_channel_data.index,
-    #     ).rename(columns={0: k})
-
-    #     data.update(rescaled_data)
+        logger.info(f'Report generated: {report_path}')
+    except Exception as e:
+        logger.warning(f'Failed to generate report: {e}')
 
     data = reorganize_dfcolumns(data, markers, self.dimensionEmbedding)
 

@@ -1,329 +1,253 @@
-# GENERAL PROGRAM CONFIGURATIONS
-
-inDir: /Users/<username>/Desktop/cylinter_demo
-# Path to CyLinter input directory containing multi-channel
-# image files (TIFF or OME-TIFF), segmentation outlines (OME-TIFF),
-# segmentation masks (TIFF), and corresponding single-cell feature tables (CSV)
-
-outDir: /Users/<username>/Desktop/cylinter_demo/output
-# CyLinter output directory. Path is created if it does not exist.
-
-sampleMetadata:
-  "1": ["1", "Normal kidney cortex", "NKC", "CANCER-FALSE", 1]
-  "15": ["15", "Glioblastoma", "GBM", "CANCER-TRUE", 1]
-  "18": ["18", "Mesothelioma", "MTO", "CANCER-TRUE", 1]
-  "68": ["68", "Tonsil", "TSL", "CANCER-FALSE", 3]
-# Sample metadata dictionary: keys = file names; values = list of strings.
-# First elements: sample names (str)
-# Second elements: descriptive text of experimental condition (str)
-# Third elements: abbreviation of experimental condition (str)
-# Fourth elements: comma-delimited string of arbitrary binary declarations
-# for computing t-statistics between two groups of samples (str dytpe)
-# Fifth elements: replicate number specifying biological or
-# technical replicates (int)
-
-samplesToExclude: []
-# (list of strs) Sample names to exclude from analysis specified
-# according to the first elements of sampleMetadata configuration.
-
-counterstainChannel: "DNA1"
-# (str) Name of marker in markers.csv file for use in visualizing nuclear counterstain
-
-markersToExclude: ["Rabbit IgG", "Goat IgG", "Mouse IgG", "CD56", "CD13",
-                   "pAUR", "CCNE", "CDKN2A", "PCNA_1", "CDKN1B_2",
-                   "CD63", "CD32", "CCNA2", "CDKN1C", "PCNA_1",
-                   "CDKN1B_1", "CCND1", "cPARP", "pCREB",
-                   "CCNB1", "PCNA_2", "CDK2"
-                   ]
-# (list of strs) Immunomarkers to exclude from analysis
-# Does not include nuclear dyes. They are needed for the
-# cycleCorrelation module to remove cell dropout.
+# CyLinter Configuration File
+# ============================
+# 自动模式（默认）：管道在无 GUI 环境下全自动运行，使用统计/ML 默认参数。
+# Web 审查模式：通过 --web-review 启动浏览器交互界面审查 selectROIs 或 gating。
+# 参数覆盖：通过 --override 或 --override-file 微调自动选择的参数。
 
 ###############################################################################
-# MODULE-SPECIFIC CONFIGURATIONS
+# 通用配置
+###############################################################################
 
-# selectROIs-------------------------------------------------------------------
-delintMode: True
-# (bool) Whether to drop (True; negative selection) or
-# retain (False; positive selection) cells selected by ROIs.
+inDir: /path/to/sample_directory
+# 输入目录路径。支持三种布局（自动检测）：
+#
+# 1. 单样本模式 — inDir 就是样本目录：
+#    inDir/
+#    ├── ometiff/{X}__{X}__{X}.ome.tiff
+#    ├── masks/{X}__{X}__{X}.segmentation.ome.tiff
+#    ├── quant/{X}__{X}__{X}.csv
+#    └── markers.csv
+#
+# 2. 多样本模式 — inDir 是父目录，每个子目录是一个样本：
+#    inDir/
+#    ├── 5G/
+#    │   ├── ometiff/5G__5G__5G.ome.tiff
+#    │   ├── masks/5G__5G__5G.segmentation.ome.tiff
+#    │   ├── quant/5G__5G__5G.csv
+#    │   └── markers.csv
+#    └── 6A/
+#        └── ...
+#
+# 3. 标准模式（兼容旧版）— inDir 下有 csv/, tif/, seg/, mask/ 子目录
 
-showAbChannels: True
-# (bool) Whether to show all immunomarker channels (True) when Napari
-# is open (may be memory limiting) or show cycle 1 DNA only (False).
+outDir: /path/to/output_directory
+# 输出目录。检查点、QC 报告和 HTML 审查报告保存在此。
+# 路径不存在时自动创建。
 
-samplesForROISelection: ["1", "15", "18", "68"]
-# (list of strs) Sample names for ROI selection specified
-# according to the first elements of sampleMetadata configuration.
+sampleMetadata:
+  "5G": ["5G", "Tumor", "TMR", "GROUP-A", 1]
+# 样本元数据字典。
+# 键 = 文件名前缀（对应目录名或文件名）
+# 值 = [样本名, 条件描述, 条件缩写, 分组声明, 重复号]
+#
+# 示例（多样本）：
+#   "5G": ["5G", "Tumor", "TMR", "GROUP-A", 1]
+#   "6A": ["6A", "Normal", "NML", "GROUP-B", 1]
+#   "8C": ["8C", "Tumor", "TMR", "GROUP-A", 2]
+
+samplesToExclude: []
+# (list of str) 要排除的样本名列表
+
+counterstainChannel: "DAPI"
+# (str) DNA 对比染色通道名（对应 markers.csv 中的 marker_name）
+
+markersToExclude: []
+# (list of str) 要排除的免疫标记列表（不包括 DNA 通道）
+# 示例: ["Rabbit IgG", "Goat IgG", "Mouse IgG"]
+
+###############################################################################
+# 模块配置
+###############################################################################
+
+# selectROIs ------------------------------------------------------------------
+
+samplesForROISelection: []
+# (list of str) 需要 ROI 选择的样本名列表。
+# 留空则跳过 ROI 选择（保留所有数据点）。
+# 示例: ["5G", "6A"]
 
 autoArtifactDetection: True
-# (bool) Whether to display tools for automated artifact detection in Napari window
+# (bool) 是否使用自动伪影检测。
+# True: 使用 artifact_detector_v3 自动检测组织伪影
+# False: 不检测伪影，保留所有数据点
 
 artifactDetectionMethod: "classical"
-# (str) Algorithm used for automated artifact detection (current option: "classical").
-# Multi-layer perceptron method ("MLP") currently under development.
+# (str) 伪影检测算法（当前选项: "classical"）
 
+delintMode: True
+# (bool) ROI 选择模式：
+# True: 负选（排除 ROI 内的细胞）— 用于去除伪影
+# False: 正选（保留 ROI 内的细胞）— 用于选择感兴趣区域
 
-# intensityFilter-------------------------------------------------------------------
+# intensityFilter -------------------------------------------------------------
+
 numBinsIntensity: 50
-# (int) Number of bins for DNA intensity histograms.
+# (int) DNA 强度直方图的 bin 数量
 
+# areaFilter ------------------------------------------------------------------
 
-# areaFilter-------------------------------------------------------------------
 numBinsArea: 50
-# (int) Number of bins for DNA area histograms.
+# (int) 细胞面积直方图的 bin 数量
 
+# cycleCorrelation ------------------------------------------------------------
 
-# cycleCorrelation-------------------------------------------------------------------
 numBinsCorrelation: 50
-# (int) Number of bins for DNA1/DNAn histograms.
+# (int) DNA 周期比率直方图的 bin 数量
 
+# pruneOutliers ---------------------------------------------------------------
+# 自动模式使用固定百分位截断 [1.0, 99.0]。
+# 可通过 --override 自定义每个通道的百分位值。
+# 示例: cylinter config.yml --override pruneOutliers CD3=[2.0,98.0]
 
-# pruneOutliers-------------------------------------------------------------------
-hexbins: False
-# (bool) Whether to use hexbins (True) or scatter plots (False) to plot
-# single-cell signal intensities. Scatter plots allow for higher resolution,
-# but may require longer rendering times.
+# metaQC (可选) ---------------------------------------------------------------
 
-hexbinGridSize: 20
-# (int) Hexbin grid size when hexins=True.
-# Higher values increase bin resolution.
-
-
-# metaQC (optional)-------------------------------------------------------------------
 metaQC: False
-# (bool) Whether to perform data reclassification based on
-# unsupervised clustering results of combinations of clean and
-# noisy (previously-redacted) data.
+# (bool) 是否执行基于 UMAP/HDBSCAN 的数据重分类。
+# 自动模式使用默认 MCS=200 和 reclass_tuple=(0.75, 0.75)。
 
 embeddingAlgorithmQC: "UMAP"
-# (str) Embedding algorithm used for clustering (options: "TSNE" or "UMAP").
+# (str) 嵌入算法 ("TSNE" 或 "UMAP")
 
 channelExclusionsClusteringQC: []
-# (list of strs) Immunomarkers to exclude from clustering.
+# (list of str) 从 metaQC 聚类中排除的标记
 
 samplesToRemoveClusteringQC: []
-# (list of strs) Samples to exclude from clustering.
+# (list of str) 从 metaQC 聚类中排除的样本
 
 percentDataPerChunk: 0.2
-# (float) Fraction of data to undergo embedding and
-# clustering per reclassifaction cycle.
+# (float) 每个数据块的比例（0.0-1.0）
 
 colormapAnnotationQC: "Sample"
-# (str) Metadata annotation to colormap the embedding: Sample or Condition.
+# (str) 嵌入图着色依据: "Sample" 或 "Condition"
 
 metricQC: "euclidean"
-# (str) Distance metric for computing embedding.
-# Choose from valid metrics used by scipy.spatial.distance.pdist:
-# "braycurtis", "canberra", "chebyshev", "cityblock", "correlation", "cosine",
-# "dice", "euclidean", "hamming", "jaccard", "jensenshannon", "kulsinski",
-# "mahalanobis", "matching", "minkowski", "rogerstanimoto", "russellrao",
-# "seuclidean", "sokalmichener", "sokalsneath", "sqeuclidean", "yule".
+# (str) 距离度量
 
-# --------------------------------------
-# tSNE-specific configurations:
-# https://scikit-learn.org/stable/modules/generated/sklearn.manifold.TSNE.html
-perplexityQC: 50.0
-# (float) Related to the number of nearest neighbors used in other
-# manifold learning algorithms. Larger datasets usually require
-# larger perplexity. Different values can result in significantly
-# different results.
-
-earlyExaggerationQC: 12.0
-# (float) For larger values, the space between natural clusters
-# will be larger in the embedded space.
-
-learningRateTSNEQC: 200.0
-# (float) tSNE learning rate (typically between 10.0 and 1000.0).
-
-randomStateQC: 5
-# (int) Determines the random number generator for reproducible results
-# across multiple function calls.
-
-# --------------------------------------
-# UMAP-specific configurations:
-# https://umap-learn.readthedocs.io/en/latest/api.html
+# UMAP 参数 (metaQC)
 nNeighborsQC: 6
-# (int) The size of local neighborhood (in terms of number of
-# neighboring sample points) used for manifold approximation.
-# Larger values result in more global views of the manifold,
-# while smaller values result in more local data being preserved.
-# In general values should be in the range 2 to 100.
-
 learningRateUMAPQC: 1.0
-# (float) The initial learning rate for the embedding optimization.
-
 minDistQC: 0.1
-# (float) The effective minimum distance between embedded points.
-# Smaller values will result in a more clustered/clumped
-# embedding where nearby points on the manifold are drawn
-# closer together, while larger values will result on a more
-# even dispersal of points. The value should be set relative
-# to the spread value, which determines the scale at which
-# embedded points will be spread out.
-
 repulsionStrengthQC: 5.0
-# (float) Weighting applied to negative samples in low dimensional
-# embedding optimization. Values higher than one will
-# result in greater weight being given to negative samples.
 
+# tSNE 参数 (metaQC，仅当 embeddingAlgorithmQC="TSNE" 时使用)
+perplexityQC: 50.0
+earlyExaggerationQC: 12.0
+learningRateTSNEQC: 200.0
+randomStateQC: 5
 
-# PCA-------------------------------------------------------------------
+# PCA -------------------------------------------------------------------------
+
 channelExclusionsPCA: []
-# (strs) Immunomarkers to exclude from PCA analysis.
+# (list of str) 从 PCA 中排除的标记
 
 samplesToRemovePCA: []
-# (list of strs) Samples to exclude from PCA analysis.
+# (list of str) 从 PCA 中排除的样本
 
 dimensionPCA: 2
-# (int) Number of PCs to compute.
+# (int) PCA 维度数
 
 pointSize: 90.0
-# (float) scatter point size for sample scores plot.
+# (float) PCA 散点图点大小
 
 labelPoints: True
-# (bool) Annotate scatter points with condition abbreviations
-# from sampleMetadata configuration.
+# (bool) 是否在 PCA 图上标注条件缩写
 
 distanceCutoff: 0.15
-# (float) Maximum distance between data points in PCA scores plot to
-# be annotated with a common label. Useful for increasing visual clarity
-# of PCA plots containing many data points. Applicable when
-# labelPoints is True.
+# (float) PCA 图中标签合并的最大距离
 
 conditionsToSilhouette: []
-# (list of strs) List of abbreviated condition names whose corresponding
-#scores plot points will be greyed out, left unannotated, and sent to the back
-# of the plot (zorder). Useful for increasing visual clarity of PCA
-# plots containing many data points.
+# (list of str) 在 PCA 图中灰化的条件缩写列表
 
+# gating (可选) ---------------------------------------------------------------
 
-# gating (optional)-------------------------------------------------------------------
 gating: False
-# (bool) Whether to perform SYLARAS-style gating on single-cell data.
-# Cell Syst. 2020 Sep 23;11(3):272-285.e9 PMID: 32898474
+# (bool) 是否执行门控分析。
+# 自动模式使用 GMM/Otsu 方法计算默认门控阈值。
+# 可通过 --web-review gating 启动浏览器界面手动调整。
 
 channelExclusionsGating: []
-# (list of strs) Immunomarkers to exclude from gating.
+# (list of str) 从门控中排除的标记
 
 samplesToRemoveGating: []
-# (list of strs) Samples to exclude from gating.
+# (list of str) 从门控中排除的样本
 
 vectorThreshold: 100
-# (int) vizualize Boolean vectors (i.e., binary phenotype profiles) with cell counts >= vectorThreshold
+# (int) 显示细胞计数 >= 此值的布尔向量
 
 classes:
-  Tumor: 
+  Tumor:
     definition: [+pan-CK, +KI67, -aSMA, -CD45]
     subsets: [CDKN1A]
-# (dict) Boolean immunophenotype signatures.
-# +marker = immunopositive , -marker = immunonegative, marker = don't care
+# (dict) 布尔免疫表型签名。
+# +marker = 阳性, -marker = 阴性, marker = 不关心
+# 示例:
+#   Tumor:
+#     definition: [+pan-CK, -CD45]
+#     subsets: [KI67, CDKN1A]
+#   Immune:
+#     definition: [+CD45, -pan-CK]
+#     subsets: [CD3, CD8]
 
+# clustering ------------------------------------------------------------------
+# 自动模式在候选 MCS [50, 100, 200, 300, 500, 1000] 上搜索最优值。
+# 可通过 --override 自定义候选范围:
+#   cylinter config.yml --override clustering mcs_candidates=[100,200,500]
 
-# clustering-------------------------------------------------------------------
 embeddingAlgorithm: "UMAP"
-# (str) Embedding algorithm to use for clustering (options: "TSNE" or "UMAP").
+# (str) 嵌入算法 ("TSNE" 或 "UMAP")
 
 channelExclusionsClustering: []
-# (list of strs) Immunomarkers to exclude from clustering.
+# (list of str) 从聚类中排除的标记
 
 samplesToRemoveClustering: []
-# (list of strs) Samples to exclude from clustering.
+# (list of str) 从聚类中排除的样本
 
 normalizeTissueCounts: True
-# (bool) Make the number of cells per tissue for clustering more similar
-# through sample-weighted random sampling.
+# (bool) 是否通过加权采样平衡各样本的细胞数量
 
 fracForEmbedding: 1.0
-# (float) Fraction of cells to be embedded (range: 0.0-1.0).
-# Limits amount of data passed to downstream modules.
+# (float) 用于嵌入的细胞比例 (0.0-1.0)
 
 dimensionEmbedding: 2
-# (int) Dimension of the embedding (options: 2 or 3).
+# (int) 嵌入维度 (2 或 3)
 
 colormapAnnotationClustering: "Sample"
-# (str) Metadata annotation to colormap the embedding: Sample or Condition.
+# (str) 嵌入图着色依据: "Sample" 或 "Condition"
 
 metric: "euclidean"
-# (str) Distance metric for computing embedding.
-# Choose from valid metrics used by scipy.spatial.distance.pdist:
-# "braycurtis", "canberra", "chebyshev", "cityblock", "correlation", "cosine",
-# "dice", "euclidean", "hamming", "jaccard", "jensenshannon", "kulsinski",
-# "mahalanobis", "matching", "minkowski", "rogerstanimoto", "russellrao",
-# "seuclidean", "sokalmichener", "sokalsneath", "sqeuclidean", "yule".
+# (str) 距离度量
 
-# --------------------------------------
-# tSNE-specific configurations:
-# https://scikit-learn.org/stable/modules/generated/sklearn.manifold.TSNE.html
-perplexity: 50.0
-# (float) Related to the number of nearest neighbors used in other
-# manifold learning algorithms. Larger datasets usually require
-# larger perplexity. Different values can result in significantly
-# different results.
-
-earlyExaggeration: 12.0
-# (flaot) For larger values, the space between natural clusters
-# will be larger in the embedded space.
-
-learningRateTSNE: 200.0
-# (float) tSNE learning rate (typically between 10.0 and 1000.0).
-
-randomStateTSNE: 5
-# (int) Determines the random number generator for reproducible results
-# across multiple function calls.
-
-# --------------------------------------
-# UMAP-specific configurations:
-# https://umap-learn.readthedocs.io/en/latest/api.html
+# UMAP 参数 (clustering)
 nNeighbors: 6
-# (int) The size of local neighborhood (in terms of number of
-# neighboring sample points) used for manifold approximation.
-# Larger values result in more global views of the manifold,
-# while smaller values result in more local data being preserved.
-# In general values should be in the range 2 to 100.
-
 learningRateUMAP: 1.0
-# (float) The initial learning rate for the embedding optimization.
-
 minDist: 0.1
-# (float) The effective minimum distance between embedded points.
-# Smaller values will result in a more clustered/clumped
-# embedding where nearby points on the manifold are drawn
-# closer together, while larger values will result on a more
-# even dispersal of points. The value should be set relative
-# to the spread value, which determines the scale at which
-# embedded points will be spread out.
-
 repulsionStrength: 5.0
-# (float) Weighting applied to negative samples in low dimensional
-# embedding optimization. Values higher than one will
-# result in greater weight being given to negative samples.
-
 randomStateUMAP: 5
-# (int) Determines the random number generator for reproducible results
-# across multiple function calls.
 
+# tSNE 参数 (clustering，仅当 embeddingAlgorithm="TSNE" 时使用)
+perplexity: 50.0
+earlyExaggeration: 12.0
+learningRateTSNE: 200.0
+randomStateTSNE: 5
 
-# frequencyStats-------------------------------------------------------------------
-controlGroups: ["CANCER-FALSE"]
-# (list of strs) Corresponds to control groups for each binary declaration
-# specified as the third elements of sampleMetadata values.
+# frequencyStats --------------------------------------------------------------
+
+controlGroups: ["GROUP-B"]
+# (list of str) 对照组名称（对应 sampleMetadata 第 4 列中的分组声明）
 
 denominatorCluster: null
-# (None type) Cluster to be used as the denominator when computing cluster
-# frequency ratios. Set to null first, change to cluster integer number
-# to normalize cluster frequencies to a particular cluster if desired.
+# (null 或 int) 用作频率比分母的聚类编号。null 表示不归一化。
 
 FDRCorrection: False
-# (bool) Whether to compute p-vals and false discovery rate (FDR)-corrected
-# q-vals (True) or compute uncorrected p-vals only (False).
+# (bool) 是否计算 FDR 校正的 q 值
 
+# curateThumbnails ------------------------------------------------------------
 
-# curateThumbnails-------------------------------------------------------------
 numThumbnails: 25
-# (int) Number of examples per cluster to be curated.
+# (int) 每个聚类的缩略图数量
 
 windowSize: 30
-# (int) Number of pixels in x and y dimensions per thumbnail.
+# (int) 缩略图窗口大小（像素）
 
 segOutlines: True
-# (bool) Whether to overlay cell segmentation outlines on thumbnail images.
+# (bool) 是否在缩略图上叠加分割轮廓

@@ -1,359 +1,197 @@
 import os
-import sys
 import yaml
 import logging
 
-from natsort import natsorted
-
-from matplotlib.backends.qt_compat import QtWidgets
-from qtpy.QtCore import QTimer
-
-import napari
-from magicgui import magicgui
+import numpy as np
+import pandas as pd
 
 from ..utils import (
-    input_check, read_markers, marker_channel_number, single_channel_pyramid,
-    get_filepath, reorganize_dfcolumns, sort_qc_report
+    ModuleResult, input_check, read_markers, reorganize_dfcolumns,
+    sort_qc_report
 )
+from ..report_builder import ReportBuilder
 
 logger = logging.getLogger(__name__)
 
-channels_to_samples = {}
-arbitrary_selection_toggle = False
-sample_index = 1
 
+def compute(data, self, config):
+    """对每个抗体通道使用第 1/99 百分位计算对比度范围。
 
-def callback(self, viewer, channel, sample, data, initial_callback, next_widget, next_layout, arbitrary_widget, arbitrary_layout, qc_report, report_path):
+    Args:
+        data: pd.DataFrame，包含所有样本和通道的数据
+        self: QC 实例，包含 counterstainChannel、markersToExclude 等配置
+        config: Config 实例
 
+    Returns:
+        ModuleResult，其中 params 为 {channel_name: [contrast_min, contrast_max], ...}
+    """
     check, markers_filepath = input_check(self)
 
-    # read marker metadata
-    markers, abx_channels = read_markers( 
+    # 读取 marker 元数据
+    markers, abx_channels = read_markers(
         markers_filepath=markers_filepath,
         counterstain_channel=self.counterstainChannel,
-        markers_to_exclude=self.markersToExclude, data=None
+        markers_to_exclude=self.markersToExclude,
+        data=data
     )
 
-    # clear existing channels from Napari window if they exist
-    viewer.layers.clear()
-    
-    # remove next_widget and arbitrary_widget docks and layout
-    # attributes from Napari viewer
-    if not initial_callback:
-        viewer.window.remove_dock_widget(next_widget)
-        count = next_layout.count()
-        for i in range(count - 1, -1, -1):
-            item = next_layout.itemAt(i)
-            widget = item.widget()
-            if widget:
-                widget.setParent(None)
+    all_channels = [self.counterstainChannel] + abx_channels
+    contrast_params = {}
 
-        viewer.window.remove_dock_widget(arbitrary_widget)
-        count = arbitrary_layout.count()
-        for i in range(count - 1, -1, -1):
-            item = arbitrary_layout.itemAt(i)
-            widget = item.widget()
-            if widget:
-                widget.setParent(None)
-
-    # read segmentation outlines, add to Napari
-    file_path = get_filepath(self, check, sample, 'SEG')
-    seg, min, max = single_channel_pyramid(file_path, channel=0)
-    viewer.add_image(
-        seg, rgb=False, blending='additive', colormap='gray',
-        visible=False, name='segmentation', contrast_limits=(min, max)
-    )
-    
-    # read DNA1 channel
-    file_path = get_filepath(self, check, sample, 'TIF')
-    channel_number = marker_channel_number(
-        self, markers, self.counterstainChannel
-    )
-    dna, min, max = single_channel_pyramid(file_path, channel=channel_number)
-    viewer.add_image(
-        dna, rgb=False, blending='additive', colormap='gray',
-        name=self.counterstainChannel, contrast_limits=(min, max)
-    )
-
-    # read target antibody image
-    if channel != self.counterstainChannel:
-        channel_number = marker_channel_number(self, markers, channel)
-        file_path = get_filepath(self, check, sample, 'TIF')
-        img, min, max = single_channel_pyramid(
-            file_path, channel=channel_number
-        )
-        viewer.add_image(
-            img, rgb=False, blending='additive', colormap='green',
-            visible=True, name=channel, contrast_limits=(min, max)
-        )
-
-    # apply previously defined contrast limits if they exist 
-    try:
-        viewer.layers[self.counterstainChannel].contrast_limits = (
-            qc_report['setContrast'][
-                self.counterstainChannel][0], qc_report['setContrast'][
-                self.counterstainChannel][1]
-        )
-    except KeyError:
-        pass
-
-    try:
-        viewer.layers[channel].contrast_limits = (
-            qc_report['setContrast'][channel][0], qc_report['setContrast'][
-                channel][1])
-    except KeyError:
-        pass
-
-    # dock (or re-dock) next_widget and arbitrary_widget to Napari window
-    viewer.window.add_dock_widget(
-        next_widget, name=f'Channel: {channel},  Sample: {sample}',
-        area='right'
-    )
-    viewer.window.add_dock_widget(
-        arbitrary_widget, name='Sample Selector', area='right'
-    )
-
-    #######################################################################
-    
-    @magicgui(
-        layout='horizontal',
-        call_button='Apply Limits and Move to Next Channel -->'
-    )
-    def next_sample(channel):
-
-        global channels_to_samples
-        global arbitrary_selection_toggle
-        global sample_index
-
-        # update channel contrast yaml with selected constrast limits            
-        qc_report['setContrast'][self.counterstainChannel] = (
-            [int(i) for i in 
-             viewer.layers[self.counterstainChannel].contrast_limits]
-        )
-        qc_report['setContrast'][channel] = [
-            int(i) for i in viewer.layers[channel].contrast_limits
-        ]
-
-        # sort and dump updated qc_report to YAML file
-        qc_report_sorted = sort_qc_report(
-            qc_report, module='setContrast', 
-            order=[self.counterstainChannel] + abx_channels
-        )
-        f = open(report_path, 'w')
-        yaml.dump(qc_report_sorted, f, sort_keys=False, allow_unicode=False)
-        
-        # go to next sample
-        try:
-            if arbitrary_selection_toggle:
-                sample_index -= 1 
-
-            channel = list(channels_to_samples.keys())[sample_index]
-            sample = channels_to_samples[
-                list(channels_to_samples.keys())[sample_index]] 
-            
-            initial_callback = False
-            callback(
-                self, viewer, channel, sample, data, initial_callback, 
-                next_widget, next_layout, arbitrary_widget, arbitrary_layout,
-                qc_report, report_path
+    for channel in all_channels:
+        if channel not in data.columns:
+            logger.warning(
+                f'Channel {channel} not found in data columns, skipping.'
             )
+            continue
 
-            sample_index += 1
-            arbitrary_selection_toggle = False
-        
-        except IndexError:
+        channel_data = data[channel].dropna()
+        if len(channel_data) == 0:
+            logger.warning(
+                f'Channel {channel} has no valid data, using defaults [0, 1].'
+            )
+            contrast_params[channel] = [0, 1]
+            continue
 
-            print()
-            logger.info('Contrast Adjustments Complete!')
-            QTimer().singleShot(0, viewer.close)
-    
-    next_sample.native.setSizePolicy(
-        QtWidgets.QSizePolicy.Fixed,
-        QtWidgets.QSizePolicy.Fixed,
+        contrast_min = int(np.percentile(channel_data, 1))
+        contrast_max = int(np.percentile(channel_data, 99))
+
+        # 确保 min < max
+        if contrast_min >= contrast_max:
+            contrast_max = contrast_min + 1
+
+        contrast_params[channel] = [contrast_min, contrast_max]
+
+    return ModuleResult(
+        params=contrast_params,
+        review_data={'channels': all_channels, 'params': contrast_params},
+        metadata={'markers': markers, 'abx_channels': abx_channels}
     )
 
-    # give next_sample access to channel passed to callback
-    next_sample.channel.bind(channel)
 
-    next_layout.addWidget(next_sample.native)
-    
-    #######################################################################
+def apply(data, params, self, config):
+    """将对比度参数写入 QC Report，数据本身不变（直通返回）。
 
-    @magicgui(layout='vertical', call_button='Enter', 
-              sample={'choices': list(natsorted(data['Sample'].unique())),
-                      'label': 'Go to Sample'})
-    def sample_selector(sample: str):
+    Args:
+        data: pd.DataFrame，输入数据
+        params: dict，{channel_name: [contrast_min, contrast_max], ...}
+        self: QC 实例
+        config: Config 实例
 
-        return sample
-
-    sample_selector.native.setSizePolicy(
-        QtWidgets.QSizePolicy.Fixed,
-        QtWidgets.QSizePolicy.Fixed
-    )
-    
-    # Set the current sample value immediately after creating the widget
-    sample_selector.sample.value = sample
-
-    arbitrary_layout.addWidget(sample_selector.native)
-
-    # call connect
-    @sample_selector.called.connect
-    def sample_callback(value: str):
-
-        global arbitrary_selection_toggle
-        
-        sample = value
-
-        print()
-        if sample not in data['Sample'].unique():
-            napari.utils.notifications.show_warning(
-                'Sample name not in filtered data.'
-            )
-            pass
-        else:
-            # update channel contrast yaml with selected constrast limits
-                
-            qc_report['setContrast'][self.counterstainChannel] = (
-                [int(i) for i in 
-                 viewer.layers[self.counterstainChannel].contrast_limits]
-            )
-            qc_report['setContrast'][channel] = [
-                int(i) for i in viewer.layers[channel].contrast_limits
-            ]
-
-            # dump updated qc_report to YAML file
-            qc_report_sorted = sort_qc_report(
-                qc_report, module='setContrast', 
-                order=[self.counterstainChannel] + abx_channels
-            )
-            f = open(report_path, 'w')
-            yaml.dump(
-                qc_report_sorted, f, sort_keys=False, allow_unicode=False
-            )
-
-            initial_callback = False
-            callback(
-                self, viewer, channel, sample, data, initial_callback, 
-                next_widget, next_layout, arbitrary_widget, arbitrary_layout,
-                qc_report, report_path
-            )
-
-            arbitrary_selection_toggle = True
-    
-    #######################################################################
-    # napari.utils.notifications.show_info(
-    #     f'Viewing marker {channel} in sample {sample}'
-    # )
-
-
-# main
-def setContrast(data, self, args):
-
-    global channels_to_samples
-
-    print()
-
-    check, markers_filepath = input_check(self)
-
-    # read marker metadata
-    markers, abx_channels = read_markers( 
-        markers_filepath=markers_filepath,
-        counterstain_channel=self.counterstainChannel,
-        markers_to_exclude=self.markersToExclude, data=None
-    )
-
-    # read QC report
+    Returns:
+        pd.DataFrame，与输入完全相同的数据
+    """
+    # 读取 QC report
     report_path = os.path.join(self.outDir, 'cylinter_report.yml')
     try:
         qc_report = yaml.safe_load(open(report_path))
-        reload_report = False
         if qc_report is None:
             qc_report = {}
-            reload_report = True
-        if 'setContrast' not in qc_report or qc_report['setContrast'] is None:
-            qc_report['setContrast'] = {}
-            reload_report = True
-        if reload_report:
-            qc_report_sorted = sort_qc_report(
-                qc_report, module='setContrast', order=None
-            )
-            f = open(report_path, 'w')
-            yaml.dump(
-                qc_report_sorted, f, sort_keys=False, allow_unicode=False
-            )
-            qc_report = yaml.safe_load(open(report_path))
-    except:
-        logger.info(
-            'Aborting; QC report missing from CyLinter output directory. '
-            'Re-start pipeline from aggregateData module to initialize '
-            'QC report.'
+    except Exception:
+        qc_report = {}
+
+    # 写入 setContrast 参数
+    qc_report['setContrast'] = {}
+    for channel, limits in params.items():
+        qc_report['setContrast'][channel] = [int(limits[0]), int(limits[1])]
+
+    # 确定通道排序
+    check, markers_filepath = input_check(self)
+    markers, abx_channels = read_markers(
+        markers_filepath=markers_filepath,
+        counterstain_channel=self.counterstainChannel,
+        markers_to_exclude=self.markersToExclude,
+        data=data
+    )
+    channel_order = [self.counterstainChannel] + abx_channels
+
+    # 排序并写入 QC report
+    qc_report_sorted = sort_qc_report(
+        qc_report, module='setContrast', order=channel_order
+    )
+    with open(report_path, 'w') as f:
+        yaml.dump(qc_report_sorted, f, sort_keys=False, allow_unicode=False)
+
+    # 数据直通返回
+    return data
+
+
+def generate_report(review_data, params, report_dir, report_builder=None):
+    """生成包含参数摘要表格的 HTML 报告。
+
+    Args:
+        review_data: compute 返回的 review_data
+        params: dict，{channel_name: [contrast_min, contrast_max], ...}
+        report_dir: 报告输出目录
+        report_builder: ReportBuilder 实例（可选，若为 None 则创建新实例）
+
+    Returns:
+        str，生成的 HTML 报告文件路径
+    """
+    if report_builder is None:
+        report_builder = ReportBuilder(
+            report_dir=report_dir, module_name='setContrast'
         )
-        sys.exit()
 
-    viewer = napari.Viewer(title='CyLinter')
+    # 构建参数摘要表格
+    param_table = {}
+    for channel, limits in params.items():
+        param_table[channel] = f'[{limits[0]}, {limits[1]}]'
 
-    # generate next sample selection Qt widget
-    next_widget = QtWidgets.QWidget()
-    next_layout = QtWidgets.QVBoxLayout(next_widget)
-    next_widget.setSizePolicy(
-        QtWidgets.QSizePolicy.Fixed,
-        QtWidgets.QSizePolicy.Fixed,
-    )
+    report_builder.add_parameter_table(param_table)
 
-    # generate arbitrary sample selection Qt widget
-    arbitrary_widget = QtWidgets.QWidget()
-    arbitrary_layout = QtWidgets.QVBoxLayout(arbitrary_widget)
-    arbitrary_widget.setSizePolicy(
-        QtWidgets.QSizePolicy.Fixed,
-        QtWidgets.QSizePolicy.Fixed,
-    )
+    return report_builder.build()
 
-    # identify samples with 85th percentile of median cell signal intensity  
-    # (trying to avoid outliers associated with max values)
-    for ch in [self.counterstainChannel] + abx_channels:
-        medians = data[['Sample', ch]].groupby('Sample').median()
-        percentile_value = medians.quantile(0.85).item()
-        differences = abs(medians - percentile_value)
-        # select sample whose median channel value is closest to quantile
-        selected_sample = differences.idxmin().item()  
-        channels_to_samples[ch] = selected_sample
 
-    # pass first channel and sample in channels_to_samples to callback
-    channel = list(channels_to_samples.keys())[0]
-    sample = channels_to_samples[channel] 
-    
-    initial_callback = True
-    callback(
-        self, viewer, channel, sample, data, initial_callback, 
-        next_widget, next_layout, arbitrary_widget, arbitrary_layout,
-        qc_report, report_path
-    )
-    
-    viewer.scale_bar.visible = True
-    viewer.scale_bar.unit = 'um'
+# 顶层入口函数
+def setContrast(data, self, args):
+    """setContrast 模块入口函数。
 
-    napari.run()
+    内部调用 compute → apply → generate_report。
 
+    Args:
+        data: pd.DataFrame，输入数据
+        self: QC 实例
+        args: Config 实例
+
+    Returns:
+        pd.DataFrame，处理后的数据
+    """
     print()
 
-    ###########################################################################
-    # print current channel contrast limits and exit
-     
-    if (
-        set(list(qc_report['setContrast'].keys())) == 
-        set(abx_channels + [self.counterstainChannel])
-         ):
-        logger.info('Current channel contrast settings are as follows:')
-        for k, v in qc_report['setContrast'].items():
-            logger.info(f'{k}: {v}')
-    else:
-        logger.info(
-            'Aborting; QC report does not contain contrast settings '
-            'for all channels. Please ensure limits are selected for '
-            'all channels.'
+    check, markers_filepath = input_check(self)
+
+    # 读取 marker 元数据
+    markers, abx_channels = read_markers(
+        markers_filepath=markers_filepath,
+        counterstain_channel=self.counterstainChannel,
+        markers_to_exclude=self.markersToExclude,
+        data=None
+    )
+
+    # 1. compute：计算对比度参数
+    result = compute(data, self, args)
+
+    # 2. apply：写入 QC Report，数据直通
+    data = apply(data, result.params, self, args)
+
+    # 3. generate_report：生成 HTML 审查报告
+    report_dir = os.path.join(self.outDir, 'reports')
+    try:
+        report_path = generate_report(
+            review_data=result.review_data,
+            params=result.params,
+            report_dir=report_dir
         )
-        sys.exit()
-    
+        logger.info(f'Report generated: {report_path}')
+    except Exception as e:
+        logger.warning(f'Failed to generate report: {e}')
+
+    # 打印对比度设置
+    logger.info('Current channel contrast settings are as follows:')
+    for k, v in result.params.items():
+        logger.info(f'{k}: {v}')
+
     data = reorganize_dfcolumns(data, markers, self.dimensionEmbedding)
 
     print()

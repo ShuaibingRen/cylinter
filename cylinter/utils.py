@@ -4,9 +4,8 @@ import re
 import glob
 import yaml
 import logging
-from dataclasses import dataclass
-from typing import Dict
-from uuid import uuid4
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional
 import warnings
 
 import numpy as np
@@ -19,10 +18,8 @@ import seaborn as sns
 from matplotlib import colors
 import matplotlib.pyplot as plt
 from matplotlib.path import Path
-from matplotlib.widgets import LassoSelector
 from matplotlib.colors import TwoSlopeNorm
 
-import napari
 import zarr
 import dask.array as da
 import tifffile
@@ -40,11 +37,17 @@ from scipy.stats import norm
 from scipy.signal import argrelextrema
 from sklearn.mixture import GaussianMixture
 
-from napari.utils.notifications import notification_manager, Notification, NotificationSeverity
-
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = ['.csv']
+
+
+@dataclass
+class ModuleResult:
+    """模块 compute 函数的统一返回类型"""
+    params: Dict[str, Any]           # 自动计算的参数（写入 QC Report）
+    review_data: Optional[Any] = None  # 用于生成审查报告的数据（图表、统计等）
+    metadata: Dict[str, Any] = field(default_factory=dict)  # 额外元数据
 
 
 def log_banner(log_function, msg):
@@ -62,6 +65,126 @@ def log_multiline(log_function, msg):
         log_function(line)
 
 
+def _check_custom_single_sample_layout(self):
+    """检测自定义的单样本/多样本目录布局。
+
+    支持两种模式，通过自动检测区分：
+
+    **单样本模式** — inDir 本身就是样本目录::
+
+        inDir (= 5G/)
+        ├── ometiff/5G__5G__5G.ome.tiff
+        ├── masks/5G__5G__5G.segmentation.ome.tiff
+        ├── quant/5G__5G__5G.csv
+        └── markers.csv
+
+    **多样本模式** — inDir 是父目录，每个子目录是一个样本::
+
+        inDir/
+        ├── 5G/
+        │   ├── ometiff/5G__5G__5G.ome.tiff
+        │   ├── masks/5G__5G__5G.segmentation.ome.tiff
+        │   ├── quant/5G__5G__5G.csv
+        │   └── markers.csv
+        └── 6A/
+            ├── ometiff/6A__6A__6A.ome.tiff
+            └── ...
+
+    文件名模式: {sample}__{sample}__{sample}.xxx
+    没有单独的分割轮廓文件（SEG），SEG 请求回退到 MASK。
+
+    Returns:
+        ('custom_single_sample', markers_filepath) 或
+        ('custom_multi_sample', markers_filepath) 如果匹配成功，
+        否则 None
+    """
+    indir = str(self.inDir)
+
+    # ── 检测单样本模式：inDir 下直接有 ometiff/ 子目录 ──
+    if os.path.isdir(os.path.join(indir, 'ometiff')):
+        # inDir 本身就是样本目录
+        sample_key = list(self.sampleNames.keys())[0]
+        prefix = f'{sample_key}__{sample_key}__{sample_key}'
+
+        # 验证必需文件
+        markers_path = os.path.join(indir, 'markers.csv')
+        if not os.path.isfile(markers_path):
+            logger.info(f'Aborting; markers.csv not found in {indir}')
+            sys.exit()
+
+        tif_matches = glob.glob(
+            os.path.join(indir, 'ometiff', f'{prefix}.ome.tif*'))
+        if not tif_matches:
+            logger.info(f'Aborting; OME-TIFF not found: '
+                        f'{indir}/ometiff/{prefix}.ome.tif*')
+            sys.exit()
+
+        mask_matches = glob.glob(
+            os.path.join(indir, 'masks', f'{prefix}*.tif*'))
+        if not mask_matches:
+            logger.info(f'Aborting; segmentation mask not found: '
+                        f'{indir}/masks/{prefix}*.tif*')
+            sys.exit()
+
+        csv_path = os.path.join(indir, 'quant', f'{prefix}.csv')
+        if not os.path.isfile(csv_path):
+            logger.info(f'Aborting; CSV not found: {csv_path}')
+            sys.exit()
+
+        return 'custom_single_sample', markers_path
+
+    # ── 检测多样本模式：inDir 下的子目录含有 ometiff/ ──
+    first_key = list(self.sampleNames.keys())[0]
+    first_sample_dir = os.path.join(indir, first_key)
+
+    if not os.path.isdir(first_sample_dir):
+        return None
+    if not os.path.isdir(os.path.join(first_sample_dir, 'ometiff')):
+        return None
+
+    # 验证所有样本
+    markers_list = []
+    for key in self.sampleNames.keys():
+        sample_dir = os.path.join(indir, key)
+        prefix = f'{key}__{key}__{key}'
+
+        if not os.path.isdir(sample_dir):
+            logger.info(f'Aborting; sample directory not found: {sample_dir}')
+            sys.exit()
+
+        markers_path = os.path.join(sample_dir, 'markers.csv')
+        if not os.path.isfile(markers_path):
+            logger.info(f'Aborting; markers.csv not found in {sample_dir}')
+            sys.exit()
+        markers_list.append(pd.read_csv(markers_path))
+
+        tif_matches = glob.glob(
+            os.path.join(sample_dir, 'ometiff', f'{prefix}.ome.tif*'))
+        if not tif_matches:
+            logger.info(f'Aborting; OME-TIFF not found for sample {key}')
+            sys.exit()
+
+        mask_matches = glob.glob(
+            os.path.join(sample_dir, 'masks', f'{prefix}*.tif*'))
+        if not mask_matches:
+            logger.info(f'Aborting; segmentation mask not found for sample {key}')
+            sys.exit()
+
+        csv_path = os.path.join(sample_dir, 'quant', f'{prefix}.csv')
+        if not os.path.isfile(csv_path):
+            logger.info(f'Aborting; CSV not found: {csv_path}')
+            sys.exit()
+
+    # 验证所有 markers.csv 一致
+    if len(markers_list) > 1:
+        if not all(m.equals(markers_list[0]) for m in markers_list):
+            logger.info('Aborting; markers.csv files differ between samples.')
+            sys.exit()
+
+    markers_filepath = os.path.join(indir, first_key, 'markers.csv')
+    return 'custom_multi_sample', markers_filepath
+
+
 def input_check(self):
 
     # check for redundant sampleMetadata keys
@@ -70,6 +193,15 @@ def input_check(self):
         sys.exit()
     
     contents = os.listdir(self.inDir)
+
+    # ── Check for custom per-sample directory layout ──────────────────
+    # Layout: inDir/{sample}/ometiff/{X}__{X}__{X}.ome.tiff
+    #                        masks/{X}__{X}__{X}.segmentation.ome.tiff
+    #                        quant/{X}__{X}__{X}.csv
+    #                        markers.csv
+    custom_match = _check_custom_single_sample_layout(self)
+    if custom_match is not None:
+        return custom_match
 
     # check whether input directory contains expected files and folders:
     if any(element not in contents for element in
@@ -367,13 +499,49 @@ def get_filepath(self, check, sample, file_type):
                              f"{segmentation_method}-{sample_name}", 
                              f"{segmentation_object}*.tif"))[0]
 
+    elif check == 'custom_single_sample':
+        # 单样本模式: inDir 本身就是样本目录
+        #   inDir/ometiff/{key}__{key}__{key}.ome.tiff
+        #   inDir/masks/{key}__{key}__{key}.segmentation.ome.tiff
+        #   inDir/quant/{key}__{key}__{key}.csv
+        prefix = f'{sampleMetadata_key}__{sampleMetadata_key}__{sampleMetadata_key}'
+        sample_dir = str(self.inDir)
+
+        if file_type == 'CSV':
+            file_path = os.path.join(sample_dir, 'quant', f'{prefix}.csv')
+        elif file_type == 'TIF':
+            file_path = glob.glob(
+                os.path.join(sample_dir, 'ometiff', f'{prefix}.ome.tif*'))[0]
+        elif file_type == 'SEG':
+            # 没有单独的轮廓文件，回退到 label mask
+            file_path = glob.glob(
+                os.path.join(sample_dir, 'masks', f'{prefix}*.tif*'))[0]
+        elif file_type == 'MASK':
+            file_path = glob.glob(
+                os.path.join(sample_dir, 'masks', f'{prefix}*.tif*'))[0]
+
+    elif check == 'custom_multi_sample':
+        # 多样本模式: inDir 是父目录，每个子目录是一个样本
+        #   inDir/{key}/ometiff/{key}__{key}__{key}.ome.tiff
+        #   inDir/{key}/masks/{key}__{key}__{key}.segmentation.ome.tiff
+        #   inDir/{key}/quant/{key}__{key}__{key}.csv
+        prefix = f'{sampleMetadata_key}__{sampleMetadata_key}__{sampleMetadata_key}'
+        sample_dir = os.path.join(str(self.inDir), sampleMetadata_key)
+
+        if file_type == 'CSV':
+            file_path = os.path.join(sample_dir, 'quant', f'{prefix}.csv')
+        elif file_type == 'TIF':
+            file_path = glob.glob(
+                os.path.join(sample_dir, 'ometiff', f'{prefix}.ome.tif*'))[0]
+        elif file_type == 'SEG':
+            # 没有单独的轮廓文件，回退到 label mask
+            file_path = glob.glob(
+                os.path.join(sample_dir, 'masks', f'{prefix}*.tif*'))[0]
+        elif file_type == 'MASK':
+            file_path = glob.glob(
+                os.path.join(sample_dir, 'masks', f'{prefix}*.tif*'))[0]
+
     return file_path
-
-
-def napari_notification(msg):
-    
-    notification_ = Notification(msg, severity=NotificationSeverity.INFO)
-    notification_manager.dispatch(notification_)
 
 
 def read_markers(markers_filepath, counterstain_channel, markers_to_exclude, data):
@@ -505,82 +673,6 @@ def single_channel_pyramid(tiff_path, channel):
         
         return pyramid, vmin, vmax
 
-
-def matplotlib_warnings(fig):
-    """suppress pyplot warning:
-    MatplotlibDeprecationWarning: Toggling axes navigation
-    from the keyboard is deprecated since 3.3 and will be
-    # removed two minor releases later."""
-    
-    fig.canvas.mpl_disconnect(
-        fig.canvas.manager.key_press_handler_id)
-
-
-def napari_warnings():
-    """suppress warning:
-    # vispy_camera.py:109: RuntimeWarning: divide by
-    # zero encountered in true_divide
-    # zoom = np.min(canvas_size / scale)"""
-    
-    np.seterr(divide='ignore')
-
-
-# scatter point selection tool
-class SelectFromCollection(object):
-    """Select indices from a matplotlib collection using `LassoSelector`.
-
-    Selected indices are saved in the `ind` attribute. This tool fades out the
-    points that are not part of the selection (i.e., reduces their alpha
-    values). If your collection has alpha < 1, this tool will permanently
-    alter the alpha values.
-
-    Note that this tool selects collection objects based on their *origins*
-    (i.e., `offsets`).
-
-    Parameters
-    ----------
-    ax : :class:`~matplotlib.axes.Axes`
-        Axes to interact with.
-
-    collection : :class:`matplotlib.collections.Collection` subclass
-        Collection you want to select from.
-
-    alpha_other : 0 <= float <= 1
-        To highlight a selection, this tool sets all selected points to an
-        alpha value of 1 and non-selected points to `alpha_other`.
-    """
-
-    def __init__(self, ax, collection, alpha_other=0.3):
-        self.canvas = ax.figure.canvas
-        self.collection = collection
-        self.alpha_other = alpha_other
-
-        self.xys = collection.get_offsets()
-        self.Npts = len(self.xys)
-
-        # Ensure that we have separate colors for each object
-        self.fc = collection.get_facecolors()
-        if len(self.fc) == 0:
-            raise ValueError('Collection must have a facecolor')
-        elif len(self.fc) == 1:
-            self.fc = np.tile(self.fc, (self.Npts, 1))
-
-        self.lasso = LassoSelector(ax, onselect=self.onselect)
-        self.ind = []
-
-    def onselect(self, verts):
-        path = Path(verts)
-        self.ind = np.nonzero(path.contains_points(self.xys))[0]
-        self.fc[:, -1] = self.alpha_other
-        self.fc[self.ind, -1] = 1
-        self.collection.set_facecolors(self.fc)
-        self.canvas.draw_idle()
-
-    def disconnect(self):
-        self.lasso.disconnect_events()
-        self.fc[:, -1] = 1
-        self.collection.set_facecolors(self.fc)
-        self.canvas.draw_idle()
 
 
 def read_dataframe(modules_list, start_module, outDir):
@@ -828,87 +920,6 @@ def fdrcorrection(pvals, alpha=0.05, method='indep', is_sorted=False):
         return reject, pvals_corrected
 
 
-def triangulate_ellipse(corners, num_segments=100):
-
-    # from Napari's GitHub page: napari/napari/layers/shapes/_shapes_utils.py
-
-    """Determines the triangulation of a path. The resulting `offsets` can
-    multiplied by a `width` scalar and be added to the resulting `centers`
-    to generate the vertices of the triangles for the triangulation, i.e.
-    `vertices = centers + width*offsets`. Using the `centers` and `offsets`
-    representation thus allows for the computed triangulation to be
-    independent of the line width.
-    Parameters
-    ----------
-    corners : np.ndarray
-        4xD array of four bounding corners of the ellipse. The ellipse will
-        still be computed properly even if the rectangle determined by the
-        corners is not axis aligned
-    num_segments : int
-        Integer determining the number of segments to use when triangulating
-        the ellipse
-    Returns
-    -------
-    vertices : np.ndarray
-        Mx2 array coordinates of vertices for triangulating an ellipse.
-        Includes the center vertex of the ellipse, followed by `num_segments`
-        vertices around the boundary of the ellipse
-    triangles : np.ndarray
-        Px2 array of the indices of the vertices for the triangles of the
-        triangulation. Has length given by `num_segments`
-    """
-    if not corners.shape[0] == 4:
-        raise ValueError(
-            trans._(
-                "Data shape does not match expected `[4, D]` shape"
-                "specifying corners for the ellipse",
-                deferred=True,
-            )
-        )
-
-    center = corners.mean(axis=0)
-    adjusted = corners - center
-
-    vec = adjusted[1] - adjusted[0]
-    len_vec = np.linalg.norm(vec)
-    if len_vec > 0:
-        # rotate to be axis aligned
-        norm_vec = vec / len_vec
-        if corners.shape[1] == 2:
-            transform = np.array(
-                [[norm_vec[0], -norm_vec[1]], [norm_vec[1], norm_vec[0]]]
-            )
-        else:
-            transform = np.array(
-                [
-                    [0, 0],
-                    [norm_vec[0], -norm_vec[1]],
-                    [norm_vec[1], norm_vec[0]],
-                ]
-            )
-        adjusted = np.matmul(adjusted, transform)
-    else:
-        transform = np.eye(corners.shape[1])
-
-    radii = abs(adjusted[0])
-    vertices = np.zeros((num_segments + 1, 2), dtype=np.float32)
-    theta = np.linspace(0, np.deg2rad(360), num_segments)
-    vertices[1:, 0] = radii[0] * np.cos(theta)
-    vertices[1:, 1] = radii[1] * np.sin(theta)
-
-    if len_vec > 0:
-        # rotate back
-        vertices = np.matmul(vertices, transform.T)
-
-    # Shift back to center
-    vertices = vertices + center
-
-    triangles = np.array([[0, i + 1, i + 2] for i in range(num_segments)])
-    triangles[-1, 2] = 1
-
-    return vertices, triangles
-
-
 def sort_qc_report(qc_report, module, order=None):
     
     # sort top-level (module) keys
@@ -927,9 +938,9 @@ def sort_qc_report(qc_report, module, order=None):
     ]
 
     if 'selectROIs' in qc_report:
-        sorted_subkeys = sorted(
-            [i for i in qc_report['selectROIs'].keys()], key=lambda x: roi_order.index(x)
-        )
+        roi_keys = [k for k in qc_report['selectROIs'].keys() if k in roi_order]
+        non_roi_keys = [k for k in qc_report['selectROIs'].keys() if k not in roi_order]
+        sorted_subkeys = sorted(roi_keys, key=lambda x: roi_order.index(x)) + non_roi_keys
         qc_report['selectROIs'] = {
             subkey: qc_report['selectROIs'][subkey] for subkey in sorted_subkeys
         }
@@ -955,7 +966,21 @@ def sort_qc_report(qc_report, module, order=None):
     return qc_report
 
 
-def compute_gmm(data, x_min, x_max, ax):
+def compute_gmm(data, x_min, x_max):
+    """Fit a Gaussian Mixture Model to data and compute lower/upper cutoffs.
+    
+    Uses BIC to select the optimal number of components (1-3), then computes
+    cutoffs based on the 0.5th and 99.5th percentiles of the tallest component.
+    
+    Args:
+        data: Array-like of shape (n_samples, 1) with the values to fit.
+        x_min: Minimum value of the data range (for GMM evaluation).
+        x_max: Maximum value of the data range (for GMM evaluation).
+    
+    Returns:
+        Tuple of (lower_cutoff, upper_cutoff, gmm_model) where gmm_model is
+        the fitted GaussianMixture instance (for report generation).
+    """
     
     # select number components based on Bayesian Information Criterion (BIC)
     
@@ -995,44 +1020,27 @@ def compute_gmm(data, x_min, x_max, ax):
         )
         gmm.fit(data)
 
-    # generate points (along the DNA intensity histogram X range) for plotting the GMM 
+    # generate points (along the data range) for evaluating the GMM 
     x = np.linspace(x_min, x_max, 100)
-    log_prob = gmm.score_samples(x.reshape(-1, 1))
-    pdf = np.exp(log_prob)
 
-    # plot overall GMM fit
-    # ax.plot(x, pdf, c='k', lw=3, alpha=0.75, label='GMM fit')
-
-    # plot individual GMM components
+    # evaluate individual GMM components to find the tallest peak
     peak_maxs = []
     for i in range(gmm.n_components):
         pdf = (
             (gmm.weights_[i] * 
              norm.pdf(x, gmm.means_[i, 0], np.sqrt(gmm.covariances_[i, 0, 0])))
         )
-        ax.plot(x, pdf, '--', lw=3, alpha=0.75, label=f'GMM {i+1}')
         peak_maxs.append(pdf.max())
-    
-    ax.set_ylim(0, None)  # ensuring GMM y-axis starts at 0
-    
-    leg = ax.legend(prop={'size': 7})
-    for legobj in leg.legend_handles:
-        legobj.set_linewidth(5.0)
-
-    ax.grid(False)
 
     # find the GMM component with the tallest peak
     comp_index = np.argmax(peak_maxs)
 
-    # find index of GMM component with mean closest to the mean of the overall histogram 
-    # comp_index = np.argmin(np.abs(gmm.means_ - np.mean(data)))
-    
     comp_mean = gmm.means_[comp_index, 0]
     comp_std = np.sqrt(gmm.covariances_[comp_index, 0, 0])
     comp_lower_percentile = norm.ppf(0.005, comp_mean, comp_std)
     comp_upper_percentile = norm.ppf(0.995, comp_mean, comp_std)
 
-    return comp_lower_percentile, comp_upper_percentile
+    return comp_lower_percentile, comp_upper_percentile, gmm
 
 
 def artifact_detector_v3(pyramid, downscale=2, erosion_kernel_size=5, lower_quantile_cutoff=0.2, max_contrast=20, h=None, debug=False):
@@ -1113,101 +1121,3 @@ def upscale(raw_im, target_im):
     return skimage.transform.resize(
         raw_im, target_im.shape, order=0, preserve_range=True, anti_aliasing=False
     )
-
-
-@dataclass
-class ArtifactInfo():
-    params: Dict
-    mask: np.ndarray
-    transformed: np.ndarray
-    seeds: np.ndarray
-    tols: np.ndarray
-    features: pd.DataFrame = None
-    artifact_layer: napari.layers.Image = None
-    seed_layer: napari.layers.Points = None
-        
-    def update_mask(self, new_mask):
-        
-        self.mask = new_mask
-        self.artifact_layer.data = upscale(self.mask, 
-                                           self.artifact_layer.data)
-        self.artifact_layer.refresh()
-
-    def bind_listener_seeds(self, viewer, global_state, tolerance_spinbox):
-        
-        seed_layer = self.seed_layer
-        if seed_layer is None:
-            return
-        
-        def point_clicked_callback(event):
-            
-            current_layer = viewer.layers.selection.active
-            global_state.current_layer = current_layer
-            features = seed_layer.current_properties
-            global_state.current_point = self.seeds[features['id'][0]]
-            global_state.current_tol = features['tol'][0]
-            tolerance_spinbox.value = features['tol'][0]
-        
-        def point_changed_callback(event):
-            
-            current_layer = viewer.layers.selection.active
-            abx_channel = current_layer.metadata['abx_channel']
-            pt_id = current_layer.current_properties['id'][0]
-            artifact_info = self
-            im_transformed = artifact_info.transformed
-            global_state.current_layer = current_layer
-            df = artifact_info.seed_layer.features.copy() 
-            # preemptive...but might be wasteful if df is large
-            
-            if event.action == 'add':
-                df = seed_layer.features
-                pt_id = uuid4()
-                df.loc[df.index[-1], 'id'] = pt_id
-                df.loc[df.index[-1], 'tol'] = 0
-                seed = (
-                    (current_layer.data[-1] / 
-                     (2**current_layer.metadata['downscale'])).astype(int)
-                )
-                artifact_info.seeds[pt_id] = seed
-                new_fill = flood(im_transformed, seed_point=tuple(seed), tolerance=0)
-                artifact_info.update_mask(artifact_info.mask + new_fill)
-            elif event.action == 'remove':
-                optimal_tol = global_state.current_tol
-                old_fill = flood(
-                    im_transformed, seed_point=tuple(global_state.current_point),
-                    tolerance=optimal_tol
-                ) 
-                artifact_info.update_mask(artifact_info.mask - old_fill)
-        
-        seed_layer.events.current_properties.connect(point_clicked_callback)
-        seed_layer.events.data.connect(point_changed_callback)
-    
-    def render_seeds(self, viewer, loaded_ims, layer_name, abx_channel):
-
-        if len(self.seeds) > 0:
-            seeds = np.vstack(list(self.seeds.values()))
-            ids = list(self.seeds.keys())
-        else:
-            seeds = ids = []
-        self.seed_layer = viewer.add_points(
-            seeds * (2**self.params['downscale']), name=layer_name[abx_channel + '_seeds'],
-            face_color=[1, 0, 0, 1], border_color=[0, 0, 0, 0],
-            size=int(max(*self.mask.shape) * (2**self.params['downscale']) / 100),
-            features={'id': ids, 'tol': self.tols}, visible=False)
-        self.features = self.seed_layer.features
-        self.seed_layer.metadata['abx_channel'] = abx_channel
-        self.seed_layer.metadata['downscale'] = self.params['downscale']
-
-    def render_mask(self, viewer, loaded_ims, layer_name, abx_channel):
-        
-        grayscale = upscale(self.mask > 0, loaded_ims[abx_channel][0])
-        self.artifact_layer = viewer.add_image(
-            grayscale, name=layer_name[abx_channel + '_mask'],
-            opacity=0.5, visible=False, blending='additive'
-        )
-        self.artifact_layer.metadata['abx_channel'] = abx_channel
-
-    def render(self, viewer, loaded_ims, layer_name, abx_channel):
-        
-        self.render_seeds(viewer, loaded_ims, layer_name, abx_channel)
-        self.render_mask(viewer, loaded_ims, layer_name, abx_channel)

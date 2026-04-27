@@ -51,7 +51,6 @@ class Config:
         # CLASS MODULE CONFIGURATIONS
         
         config.delintMode = bool(data['delintMode'])
-        config.showAbChannels = bool(data['showAbChannels'])
         config.samplesForROISelection = list(data['samplesForROISelection'])
         config.autoArtifactDetection = bool(data['autoArtifactDetection'])
         config.artifactDetectionMethod = str(data['artifactDetectionMethod'])
@@ -61,9 +60,6 @@ class Config:
         config.numBinsArea = int(data['numBinsArea'])
 
         config.numBinsCorrelation = int(data['numBinsCorrelation'])
-
-        config.hexbins = bool(data['hexbins'])
-        config.hexbinGridSize = int(data['hexbinGridSize'])
 
         config.metaQC = bool(data['metaQC'])
 

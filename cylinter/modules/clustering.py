@@ -2,27 +2,23 @@ import os
 import sys
 import yaml
 import logging
+import math
 
 import numpy as np
 import pandas as pd
 
 from natsort import natsorted
 from itertools import product
-import math
-
 from datetime import datetime
 
-import seaborn as sns
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib import animation
 from matplotlib.lines import Line2D
 from matplotlib.colors import ListedColormap
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from qtpy.QtCore import QTimer
-from matplotlib.backends.qt_compat import QtWidgets
-from matplotlib.backends.backend_qt5agg import (
-    FigureCanvas, NavigationToolbar2QT as NavigationToolbar
-)
+
+import seaborn as sns
 
 from umap import UMAP
 from sklearn.manifold import TSNE
@@ -31,27 +27,43 @@ from joblib import Memory
 
 from sklearn.metrics import silhouette_samples, silhouette_score
 
-from magicgui import magicgui
-import napari
-
 from ..utils import (
-    input_check, read_markers, matplotlib_warnings, categorical_cmap,
-    SelectFromCollection, cluster_expression, marker_channel_number,
-    single_channel_pyramid, log_banner, log_multiline, get_filepath,
-    reorganize_dfcolumns, sort_qc_report
+    ModuleResult, input_check, read_markers, categorical_cmap,
+    cluster_expression, reorganize_dfcolumns, sort_qc_report,
+    log_banner, log_multiline
 )
+from ..report_builder import ReportBuilder
 
 logger = logging.getLogger(__name__)
 
+# Default candidate MCS values for automatic search
+DEFAULT_MCS_CANDIDATES = [50, 100, 200, 300, 500, 1000]
+DEFAULT_FALLBACK_MCS = 200
 
-def clustering(data, self, args):
 
-    print()
+def compute(data, self, config):
+    """在候选 MCS 值上搜索最优聚类参数。
 
+    候选 MCS: [50, 100, 200, 300, 500, 1000]（可通过 override 自定义）
+    选择标准: 最高平均 Silhouette Score
+
+    Args:
+        data: pd.DataFrame，包含所有样本和通道的数据
+        self: QC 实例，包含 clustering 相关配置
+        config: Config 实例
+
+    Returns:
+        ModuleResult:
+            params: {mcs: int, silhouette_scores: {mcs: score, ...},
+                     abx_channels: list, markers: DataFrame}
+            review_data: {embedding: ndarray, cluster_labels: ndarray,
+                          silhouette_plot_data: dict, emb_dim: int,
+                          data_for_emb_channels: DataFrame}
+    """
     check, markers_filepath = input_check(self)
-    
+
     # read marker metadata
-    markers, abx_channels = read_markers( 
+    markers, abx_channels = read_markers(
         markers_filepath=markers_filepath,
         counterstain_channel=self.counterstainChannel,
         markers_to_exclude=self.markersToExclude, data=None
@@ -64,8 +76,8 @@ def clustering(data, self, args):
 
     # create N-dimensional clustering subdirectory if it hasn't already
     dim_dir = os.path.join(
-            self.outDir, 'clustering', f'{self.dimensionEmbedding}d'
-        )
+        self.outDir, 'clustering', f'{self.dimensionEmbedding}d'
+    )
     if not os.path.exists(dim_dir):
         os.makedirs(dim_dir)
 
@@ -73,71 +85,32 @@ def clustering(data, self, args):
     report_path = os.path.join(self.outDir, 'cylinter_report.yml')
     try:
         qc_report = yaml.safe_load(open(report_path))
-        reload_report = False
         if qc_report is None:
             qc_report = {}
-            reload_report = True
         if 'clustering' not in qc_report or qc_report['clustering'] is None:
             qc_report['clustering'] = {}
-            reload_report = True
-        if reload_report:
             qc_report_sorted = sort_qc_report(
                 qc_report, module='clustering', order=None
             )
-            f = open(report_path, 'w')
-            yaml.dump(
-                qc_report_sorted, f, sort_keys=False, allow_unicode=False
-            )
-            qc_report = yaml.safe_load(open(report_path))
-    except:
+            with open(report_path, 'w') as f:
+                yaml.dump(
+                    qc_report_sorted, f, sort_keys=False, allow_unicode=False
+                )
+    except Exception:
         logger.info(
             'Aborting; QC report missing from CyLinter output directory. '
             'Re-start pipeline from aggregateData module to '
             'initialize QC report.'
         )
         sys.exit()
-    
-    def check_report_structure(report_path):
-        
-        expected = {
-            'MCS_2d': 1,
-            'MCS_3d': 1
-        }
-        
-        try:
-            with open(report_path, 'r') as file:
-                qc_report = yaml.safe_load(file)
-                clustering = qc_report.get('clustering')
-            
-            # check if top-level key is empty 
-            if clustering is None:
-                return False
-            
-            # check that subkeys match the expected structure
-            if (f'MCS_{self.dimensionEmbedding}d' not in 
-                    set(expected.keys())):
-                return False
-            
-            # check that value types are formatted correctly
-            for key, value in expected.items():
-                if key == f'MCS_{self.dimensionEmbedding}d':
-                    if not isinstance(clustering.get(key), type(value)):
-                        return False
-            
-            return True  # all checks pass
-        
-        except FileNotFoundError:
-            return False
-    
+
     ###########################################################################
-    
-    # recapitulate df index at the point of embedding
+    # Prepare data: sample filtering and subsampling
+
     data = data[~data['Sample'].isin(self.samplesToRemoveClustering)]
 
-    # pick a random seed for reproducibility of
-    # data sampling via self.fracForEmbedding
+    # pick a random seed for reproducibility
     random_state = 5
-
     frac = self.fracForEmbedding
 
     if self.normalizeTissueCounts:
@@ -154,8 +127,7 @@ def clustering(data, self, args):
 
         else:
             logger.info(
-                'Performing weighted sampling of '
-                'cells from tissues...'
+                'Performing weighted sampling of cells from tissues...'
             )
             logger.info(
                 'Check that resulting cell counts below '
@@ -165,7 +137,6 @@ def clustering(data, self, args):
                 'If not, try embedding a smaller fraction of data '
                 'with the fracForEmbedding configuration setting.'
             )
-            print()
 
             groups = data.groupby('Sample')
             sample_sizes = groups.size()
@@ -206,10 +177,8 @@ def clustering(data, self, args):
             logger.info,
             data.groupby(['Sample']).size().to_string(index=True)
         )
-        print()
 
     else:
-
         data = data.sample(
             frac=frac,
             replace=False,
@@ -217,10 +186,10 @@ def clustering(data, self, args):
         )
 
     data.reset_index(drop=True, inplace=True)
-    print(data[abx_channels])
-    print()
 
-    # if embedding has already been computed
+    ###########################################################################
+    # Compute or load embedding
+
     if os.path.exists(os.path.join(dim_dir, 'embedding.npy')):
 
         embedding = np.load(os.path.join(dim_dir, 'embedding.npy'))
@@ -259,14 +228,13 @@ def clustering(data, self, args):
     else:
         # exit program if dimensionEmbedding configuration is not 2 or 3
         if self.dimensionEmbedding not in [2, 3]:
-            print()
-            print('Embedding dimension must be set to 2 or 3.')
+            logger.info('Embedding dimension must be set to 2 or 3.')
             sys.exit()
 
         startTime = datetime.now()
 
         if self.embeddingAlgorithm == 'TSNE':
-            print('Computing TSNE embedding.')
+            logger.info('Computing TSNE embedding.')
             embedding = TSNE(
                 n_components=self.dimensionEmbedding,
                 perplexity=self.perplexity,
@@ -277,7 +245,7 @@ def clustering(data, self, args):
                 init='pca', n_jobs=-1).fit_transform(data[abx_channels])
 
         elif self.embeddingAlgorithm == 'UMAP':
-            print('Computing UMAP embedding.')
+            logger.info('Computing UMAP embedding.')
             embedding = UMAP(
                 n_components=self.dimensionEmbedding,
                 n_neighbors=self.nNeighbors,
@@ -333,17 +301,10 @@ def clustering(data, self, args):
             data['emb2'] = embedding[:, 1]
             data['emb3'] = embedding[:, 2]
             clustering_input = data[['emb1', 'emb2', 'emb3']]
-        print()
 
-    # define the point size for cells in the embedding
-    if len(data) >= 20000:
-        point_size = 5000 / len(data)
-    else:
-        point_size = 4
-    
     ###########################################################################
-    # show abx intensity for each marker on UMAP embedding
-    
+    # Save per-channel embedding plot (if not already saved)
+
     if not os.path.exists(os.path.join(dim_dir, 'emb_channels.png')):
 
         logger.info('Coloring embedding by channel')
@@ -352,8 +313,6 @@ def clustering(data, self, args):
         nrows = math.ceil(len(abx_channels) / ncols)
 
         fig = plt.figure(figsize=(ncols, nrows))
-
-        # grid specifications
         gs = plt.GridSpec(nrows=nrows, ncols=ncols, figure=fig)
 
         subsample_size = 50000
@@ -361,17 +320,18 @@ def clustering(data, self, args):
             plot_sample = data.sample(n=len(data))
         else:
             plot_sample = data.sample(n=subsample_size)
-        
-        for e, ax in enumerate(product(range(nrows), range(ncols))):
+
+        point_size = 5000 / len(data) if len(data) >= 20000 else 4
+
+        for e, ax_pos in enumerate(product(range(nrows), range(ncols))):
 
             if e < len(abx_channels):
-
                 ch = abx_channels[e]
-                
-                if embedding.shape[1] == 3:
-                    ax = fig.add_subplot(gs[ax[0], ax[1]], projection='3d')
-                    ax.view_init(azim=-130, elev=10)  # all clusters view
 
+                if embedding.shape[1] == 3:
+                    ax = fig.add_subplot(
+                        gs[ax_pos[0], ax_pos[1]], projection='3d')
+                    ax.view_init(azim=-130, elev=10)
                     plot = ax.scatter(
                         plot_sample['emb1'], plot_sample['emb2'],
                         plot_sample['emb3'],
@@ -382,9 +342,8 @@ def clustering(data, self, args):
                     ax.xaxis.set_ticklabels([])
                     ax.yaxis.set_ticklabels([])
                     ax.zaxis.set_ticklabels([])
-                
                 else:
-                    ax = fig.add_subplot(gs[ax[0], ax[1]])
+                    ax = fig.add_subplot(gs[ax_pos[0], ax_pos[1]])
                     plot = ax.scatter(
                         plot_sample['emb1'], plot_sample['emb2'],
                         c=plot_sample[ch],
@@ -395,9 +354,8 @@ def clustering(data, self, args):
 
                 ax.set_title(ch, fontdict={'fontsize': 6}, pad=-0.1)
 
-            if e == len(abx_channels) - 1:  # last iteration in loop
+            if e == len(abx_channels) - 1:
                 divider = make_axes_locatable(ax)
-
                 if embedding.shape[1] == 2:
                     cax = divider.append_axes('right', size='5%', pad=0.0)
                     cbar = fig.colorbar(plot, cax=cax)
@@ -408,1177 +366,123 @@ def clustering(data, self, args):
                         which='both', labelsize=3, width=0.2, length=2, pad=0
                     )
 
-                # TO IMPLEMENT CBAR FOR 3D PLOTS
-                # cax = divider.append_axes('bottom', size='5%', pad=0.0)
-                # cbar = fig.colorbar(plot, orientation='horizontal', cax=cax)
-        
-        # plt.subplots_adjust(
-        #     left=0.01, right=0.99, bottom=0.01, top=0.99,
-        #     hspace=-0.55, wspace=0.1
-        # )
         plt.tight_layout()
-        
         plt.savefig(os.path.join(dim_dir, 'emb_channels.png'), dpi=800)
         plt.close('all')
 
-        print()
-    
     ###########################################################################
-    # interact with plots to identify optimal minimum cluster size
-    
-    while not check_report_structure(report_path):
+    # Automatic MCS search using Silhouette Score
 
-        # initialize Napari viewer without images
-        viewer = napari.Viewer(title='CyLinter')
+    # Determine candidate MCS values (support override)
+    mcs_candidates = list(DEFAULT_MCS_CANDIDATES)
 
-        # generate Qt widget
-        cluster_widget = QtWidgets.QWidget()
-
-        # generate vertical widget layout
-        cluster_layout = QtWidgets.QVBoxLayout(cluster_widget)
-
-        cluster_widget.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed,
-            QtWidgets.QSizePolicy.Maximum,
-        )
-
-        ###################################################################
-        @magicgui(
-            layout='horizontal',
-            call_button='Cluster and Plot',
-            MCS={'label': 'Min Cluster Size (MCS)', 'step': 1},
-        )
-        def cluster_and_plot(MCS: int = 200):
-
-            clustering = hdbscan.HDBSCAN(
-                min_cluster_size=MCS,
-                min_samples=None,
-                metric='euclidean', alpha=1.0, p=None,
-                algorithm='best', leaf_size=40,
-                memory=Memory(location=None),
-                approx_min_span_tree=True,
-                gen_min_span_tree=False,
-                core_dist_n_jobs=-1,
-                cluster_selection_method='eom',
-                allow_single_cluster=False,
-                prediction_data=False,
-                match_reference_implementation=False).fit(clustering_input)
-
-            data[f'cluster_{self.dimensionEmbedding}d'] = clustering.labels_
-
+    # Check for override via config or override_loader
+    # The override key is 'mcs_candidates'
+    if hasattr(config, 'get_module_overrides'):
+        overrides = config.get_module_overrides('clustering')
+        if 'mcs_candidates' in overrides:
+            mcs_candidates = list(overrides['mcs_candidates'])
             logger.info(
-                f'min_cluster_size = {MCS} {np.unique(clustering.labels_)}'
-            )
+                f'Using override MCS candidates: {mcs_candidates}')
+
+    logger.info(f'Searching MCS candidates: {mcs_candidates}')
+
+    silhouette_scores = {}
+    all_noise = True
+
+    for mcs in mcs_candidates:
+        logger.info(f'Trying min_cluster_size = {mcs}')
+
+        clust = hdbscan.HDBSCAN(
+            min_cluster_size=mcs,
+            min_samples=None,
+            metric='euclidean', alpha=1.0, p=None,
+            algorithm='best', leaf_size=40,
+            memory=Memory(location=None),
+            approx_min_span_tree=True,
+            gen_min_span_tree=False,
+            core_dist_n_jobs=-1,
+            cluster_selection_method='eom',
+            allow_single_cluster=False,
+            prediction_data=False,
+            match_reference_implementation=False).fit(clustering_input)
+
+        labels = clust.labels_
+        unique_labels = np.unique(labels)
 
-            ###################################################
-            # plot silhouette scores
-
-            silho_input = clustering_input.copy()
-            silho_input[
-                f'cluster_{self.dimensionEmbedding}d'] = clustering.labels_
-            silho_input = silho_input[
-                silho_input[f'cluster_{self.dimensionEmbedding}d'] != -1
-            ]
-
-            all_minus_one = (
-                silho_input[f'cluster_{self.dimensionEmbedding}d'] == -1).all()
-            
-            if not all_minus_one:
-                
-                # subsample clustered data for silhouette analysis
-                silho_subset = silho_input.head(50000)
-
-                cmap = categorical_cmap(
-                    numUniqueSamples=len(
-                        silho_input[
-                            f'cluster_{self.dimensionEmbedding}d'].unique()),
-                    numCatagories=10, cmap='tab10', continuous=False
-                )
-
-                cluster_centers = pd.DataFrame(
-                    index=sorted(silho_subset[
-                        f'cluster_{self.dimensionEmbedding}d'].unique())
-                )
-                
-                embed_cols = [i for i in silho_subset.columns if 'emb' in i]
-                for clus in sorted(silho_subset[
-                        f'cluster_{self.dimensionEmbedding}d'].unique()):
-                    group = silho_subset[
-                        silho_subset[
-                            f'cluster_{self.dimensionEmbedding}d'] == clus]
-                    for emb_dim in embed_cols:
-                        emb_mean = group[emb_dim].mean()
-                        cluster_centers.loc[clus, emb_dim] = emb_mean
-
-                n_clusters = len(cluster_centers.index.unique())
-
-                silhouette_spacer = 1000
-
-                if embedding.shape[1] == 2:
-                    sns.set_style('darkgrid')
-                    fig_silho, (ax1_silho, ax2_silho) = plt.subplots(1, 2)
-                    fig_silho.set_size_inches(18, 7)
-                elif embedding.shape[1] == 3:
-                    sns.set_style('darkgrid')
-                    fig_silho = plt.figure(figsize=(18, 7))
-                    gs = plt.GridSpec(1, 2, figure=fig_silho)
-                    ax1_silho = fig_silho.add_subplot(
-                        gs[0, 0], projection=None
-                    )
-                    ax2_silho = fig_silho.add_subplot(
-                        gs[0, 1], projection='3d'
-                    )
-
-                ax1_silho.set_xlim([-1, 1])
-
-                ax1_silho.set_ylim(
-                    [0, 
-                     len(silho_subset) + (n_clusters + 1) * silhouette_spacer]
-                )
-
-                sample_silhouette_values = silhouette_samples(
-                    silho_subset[embed_cols], 
-                    silho_subset[f'cluster_{self.dimensionEmbedding}d']
-                )
-
-                y_lower = silhouette_spacer
-                for i in cluster_centers.index.unique():
-
-                    ith_cluster_silhouette_values = (
-                        sample_silhouette_values[silho_subset[
-                            f'cluster_{self.dimensionEmbedding}d'] == i]
-                    )
-                    ith_cluster_silhouette_values.sort()
-
-                    size_cluster_i = ith_cluster_silhouette_values.shape[0]
-
-                    y_upper = y_lower + size_cluster_i
-
-                    color = cmap.colors[i]
-
-                    ax1_silho.fill_betweenx(
-                        np.arange(y_lower, y_upper), 0, 
-                        ith_cluster_silhouette_values,
-                        facecolor=color, edgecolor=color, alpha=0.7
-                    )
-
-                    ax1_silho.text(
-                        0.0, y_lower + 0.5 * size_cluster_i, str(i),
-                        fontdict={'size': 20 / np.log(n_clusters)}
-                    )
-
-                    # compute the new y_lower for next plot
-                    y_lower = y_upper + silhouette_spacer
-
-                silhouette_avg = silhouette_score(
-                    silho_subset[embed_cols], 
-                    silho_subset[f'cluster_{self.dimensionEmbedding}d']
-                )
-
-                ax1_silho.set_title('Silhouette Plot')
-                ax1_silho.set_xlabel('Silhouette Coefficients')
-                ax1_silho.set_ylabel('Cluster label')
-
-                ax1_silho.axvline(
-                    x=silhouette_avg, color='r', lw=0.75, linestyle='--'
-                )
-
-                ax1_silho.set_yticks([])
-
-                if embedding.shape[1] == 2:
-                    ax2_silho.scatter(
-                        silho_subset['emb1'], silho_subset['emb2'], marker='.',
-                        s=30, edgecolor='k', lw=0, alpha=1.0,
-                        c=[cmap.colors[i] for i in
-                           silho_subset[f'cluster_{self.dimensionEmbedding}d']]
-                    )
-
-                    ax2_silho.scatter(
-                        cluster_centers['emb1'], cluster_centers['emb2'],
-                        marker='o', c='white', alpha=1, s=125, edgecolor='k'
-                    )
-
-                    for i in cluster_centers.iterrows():
-                        ax2_silho.scatter(
-                            i[1]['emb1'], i[1]['emb2'], marker='$%d$' % i[0],
-                            alpha=1, s=40, edgecolor='k'
-                        )
-
-                elif embedding.shape[1] == 3:
-                    ax2_silho.scatter(
-                        silho_subset['emb1'], silho_subset['emb2'],
-                        silho_subset['emb3'], marker='.', s=30, edgecolor='k',
-                        lw=0, alpha=1.0,
-                        c=[cmap.colors[i] for i in
-                           silho_subset[f'cluster_{self.dimensionEmbedding}d']]
-                    )
-
-                    ax2_silho.scatter(
-                        cluster_centers['emb1'], cluster_centers['emb2'],
-                        cluster_centers['emb3'], marker='o', c='white',
-                        alpha=1, s=125, edgecolor='k'
-                    )
-
-                    for i in cluster_centers.iterrows():
-                        ax2_silho.scatter(
-                            i[1]['emb1'], i[1]['emb2'], i[1]['emb3'],
-                            marker='$%d$' % i[0], zorder=100, alpha=1, s=40,
-                            edgecolor='k'
-                        )
-
-                ax2_silho.set_title('Clustering')
-                ax2_silho.set_xlabel('Feature Space 1')
-                ax2_silho.set_ylabel('Feature Space 2')
-
-                total_clusters = len(
-                    silho_input[f'cluster_{self.dimensionEmbedding}d'].unique()
-                )
-
-                fig_silho.suptitle(
-                    ('MCS=%d, average silhouette score for %d/%d clusters '
-                     'in silhouette data subset is %f'
-                     % (MCS, n_clusters, total_clusters, silhouette_avg)),
-                    fontsize=14, fontweight='bold'
-                )
-
-                # show silhouette plot after cluster widget
-                # is added to Napari window (below)
-            
-            else:
-                logger.info(
-                    'All data points were determined by HDBSCAN '
-                    'to be ambiguous , skipping silhouette plot.'
-                )
-            
-            ###################################################
-
-            if embedding.shape[1] == 2:
-
-                # placeholder for lasso selection
-                selector = None
-
-                plt.close('all')
-                
-                sns.set_style('whitegrid')
-
-                fig = plt.figure()
-                matplotlib_warnings(fig)
-
-                # adjust position of 2D subplots on canvas
-                width = 0.28
-                height = 0.45
-                bottom = 0.5
-
-                x_positions = [0.03, 0.36, 0.69]
-
-                ax_cluster = fig.add_axes(
-                    [x_positions[0], bottom, width, height]
-                )
-                ax_gate = fig.add_axes([x_positions[1], bottom, width, height])
-                ax_sample = fig.add_axes(
-                    [x_positions[2], bottom, width, height]
-                )
-
-                plt.subplots_adjust(
-                    left=0.0, right=1.0, bottom=0.0,
-                    top=1.0, wspace=0.0, hspace=0.0)
-
-                # PLOT embedding
-                for color_by in [f'cluster_{self.dimensionEmbedding}d',
-                                 'class', 'annotation']:
-
-                    highlight = 'none'
-
-                    if color_by == f'cluster_{self.dimensionEmbedding}d':
-
-                        # build cmap
-                        cmap = categorical_cmap(
-                            numUniqueSamples=len(data[color_by].unique()),
-                            numCatagories=10, cmap='tab10', continuous=False
-                        )
-
-                        # make black the first color to specify
-                        # unclustered cells (cluster -1)
-                        if -1 in data[color_by].unique():
-
-                            cmap = ListedColormap(
-                                np.insert(arr=cmap.colors, obj=0,
-                                          values=[0, 0, 0], axis=0))
-
-                            # trim cmap to # unique samples
-                            trim = (
-                                len(cmap.colors) - len(
-                                    data[color_by].unique()))
-                            cmap = ListedColormap(
-                                cmap.colors[:-trim])
-
-                        sample_dict = dict(
-                            zip(natsorted(data[color_by].unique()),
-                                list(range(len(data[color_by]
-                                     .unique())))))
-
-                        c = [sample_dict[i] for i in data[color_by]]
-
-                        ax_cluster.cla()
-
-                        cluster_paths = ax_cluster.scatter(
-                            data['emb1'], data['emb2'], c=c, alpha=1.0,
-                            s=point_size, cmap=cmap, ec='k', linewidth=0.0)
-
-                        ax_cluster.set_title('HDBSCAN (lasso)', fontsize=9)
-                        ax_cluster.set_aspect('equal')
-                        ax_cluster.axes.xaxis.set_visible(False)
-                        ax_cluster.axes.yaxis.set_visible(False)
-                        ax_cluster.grid(False)
-
-                        legend_elements = []
-                        for e, i in enumerate(
-                          natsorted(data[color_by].unique())):
-
-                            hi_markers = cluster_expression(
-                                df=data, markers=abx_channels, cluster=i,
-                                num_proteins=3,
-                                clus_dim=self.dimensionEmbedding
-                            )
-
-                            legend_elements.append(
-                                Line2D([0], [0], marker='o',
-                                       color='none',
-                                       label=f'C{i}: {hi_markers}',
-                                       markerfacecolor=cmap.colors[e],
-                                       markeredgecolor='none',
-                                       lw=0.001, markersize=8)
-                            )
-
-                        ax_cluster.legend(
-                            handles=legend_elements, prop={'size': 8},
-                            loc='upper left',
-                            bbox_to_anchor=(0, 0),
-                            bbox_transform=ax_cluster.transAxes,
-                            frameon=False)
-
-                    elif color_by == 'class':
-                        title = 'Gating'
-                        
-                        if 'class' not in data.columns:
-                            c = 'gainsboro'
-                            cmap = None
-                            legend_elements = []
-                        
-                        else:
-                            
-                            # build cmap
-                            cmap = categorical_cmap(
-                                numUniqueSamples=data['class'].nunique(),
-                                numCatagories=10, cmap='tab10', 
-                                continuous=False
-                            )
-
-                            if 'unclassified' in data['class'].unique():
-                                cmap = ListedColormap(
-                                    np.insert(arr=cmap.colors, obj=0,
-                                              values=[0.0, 0.0, 0.0], axis=0)
-                                )
-                                cmap = ListedColormap(cmap.colors[:-1])
-
-                                order = (
-                                    ['unclassified'] +
-                                    list(
-                                        data['class']
-                                        .value_counts()
-                                        .drop('unclassified')
-                                        .index)
-                                )
-                                class_dict = dict(
-                                    zip(order, list(range(len(order))))
-                                )
-                            else:
-                                class_dict = dict(
-                                    zip(data['class'].value_counts().index,
-                                        list(range(len(data['class'].nunique()))))
-                                )
-
-                            c = [class_dict[i] for i in data['class']]
-
-                            legend_elements = []
-                            for vector_name, color_idx in class_dict.items():
-                                legend_elements.append(
-                                    Line2D([0], [0], marker='o',
-                                           color='none', label=vector_name,
-                                           markerfacecolor=cmap.colors[
-                                            color_idx],
-                                           markeredgecolor='none',
-                                           lw=0.001, markersize=8)
-                                )
-                        
-                        ax_gate.cla()
-                        ax_gate.scatter(
-                            data['emb1'], data['emb2'], c=c, cmap=cmap,
-                            alpha=1.0, s=point_size, ec='k', linewidth=0.0)
-
-                        ax_gate.set_title(title, fontsize=9)
-                        ax_gate.set_aspect('equal')
-                        ax_gate.axes.xaxis.set_visible(False)
-                        ax_gate.axes.yaxis.set_visible(False)
-                        ax_gate.grid(False)
-
-                        ax_gate.legend(
-                            handles=legend_elements, prop={'size': 8},
-                            loc='upper left',
-                            bbox_to_anchor=(0, 0),
-                            bbox_transform=ax_gate.transAxes,
-                            frameon=False)
-
-                    elif color_by == 'annotation':
-
-                        # build cmap
-                        cmap = categorical_cmap(
-                            numUniqueSamples=len(
-                                data[self.colormapAnnotationClustering].unique()),
-                            numCatagories=10, cmap='tab10', continuous=False
-                        )
-
-                        sample_dict = dict(
-                            zip(natsorted(
-                                data[self.colormapAnnotationClustering].unique()),
-                                list(range(len(
-                                    data[self.colormapAnnotationClustering]
-                                     .unique())))))
-
-                        c = [
-                            sample_dict[i] for i in
-                            data[self.colormapAnnotationClustering]
-                        ]
-
-                        ax_sample.cla()
-
-                        ax_sample.scatter(
-                            data['emb1'], data['emb2'], c=c, cmap=cmap,
-                            alpha=1.0, s=point_size, ec='k', linewidth=0.0
-                        )
-
-                        ax_sample.set_title(
-                            self.colormapAnnotationClustering, fontsize=9
-                        )
-                        ax_sample.set_aspect('equal')
-                        ax_sample.axes.xaxis.set_visible(False)
-                        ax_sample.axes.yaxis.set_visible(False)
-                        ax_sample.grid(False)
-
-                        legend_elements = []
-                        for e, i in enumerate(natsorted(
-                            data[self.colormapAnnotationClustering].unique()
-                        )):
-
-                            if i == highlight:
-                                markeredgecolor = 'k'
-                            else:
-                                markeredgecolor = 'none'
-
-                            legend_elements.append(
-                                Line2D([0], [0], marker='o', color='none',
-                                       label=i,
-                                       markerfacecolor=cmap.colors[e],
-                                       markeredgecolor=markeredgecolor,
-                                       lw=0.001, markersize=8)
-                            )
-
-                        ax_sample.legend(
-                            handles=legend_elements, prop={'size': 8},
-                            loc='upper left',
-                            bbox_to_anchor=(0, 0),
-                            bbox_transform=ax_sample.transAxes,
-                            frameon=False)
-            
-            elif embedding.shape[1] == 3:
-
-                # initialize figure and add to FigureCanvas
-                # before rendering plot in 3D
-                plt.close('all')
-                
-                sns.set_style('whitegrid')
-                fig = plt.figure()
-                matplotlib_warnings(fig)
-
-            count = cluster_layout.count()
-            # print('widget children:', pruned_widget.children())
-
-            # remove old widgets from widget layout
-            for i in range(count - 1, -1, -1):
-                item = cluster_layout.itemAt(i)
-                widget = item.widget()
-                # print('    item:', item)
-                # print('        widget:', widget)
-                if widget:
-                    widget.setParent(None)
-
-            # add updated widgets to widget layout
-            cluster_canvas = FigureCanvas(fig)
-
-            if embedding.shape[1] == 3:
-
-                # adjust position of 3D subplots on canvas
-                width = 0.33
-                height = 0.45
-                bottom = 0.5
-
-                x_positions = [0.0, 0.335, 0.67]
-
-                ax_cluster = fig.add_axes(
-                    [x_positions[0], bottom, width, height], projection='3d'
-                )
-                ax_gate = fig.add_axes(
-                    [x_positions[1], bottom, width, height], projection='3d'
-                )
-                ax_sample = fig.add_axes(
-                    [x_positions[2], bottom, width, height], projection='3d'
-                )
-
-                plt.subplots_adjust(
-                    left=0.0, right=1.0, bottom=0.0,
-                    top=1.0, wspace=0.0, hspace=0.0)
-
-                for color_by in [
-                    f'cluster_{self.dimensionEmbedding}d',
-                    'class', 'annotation'
-                ]:
-
-                    highlight = 'none'
-
-                    if color_by == f'cluster_{self.dimensionEmbedding}d':
-
-                        # build cmap
-                        cmap = categorical_cmap(
-                            numUniqueSamples=len(data[color_by].unique()),
-                            numCatagories=10, cmap='tab10', continuous=False
-                        )
-
-                        # make black the first color to specify
-                        # unclustered cells (cluster -1)
-                        if -1 in data[color_by].unique():
-                            cmap = ListedColormap(
-                                np.insert(arr=cmap.colors, obj=0,
-                                          values=[0.0, 0.0, 0.0], axis=0)
-                            )
-
-                            # trim qualitative cmap to number
-                            # of unique samples
-                            trim = len(cmap.colors) - len(data[color_by].unique())
-                            cmap = ListedColormap(cmap.colors[:-trim])
-
-                        sample_dict = dict(
-                            zip(
-                                natsorted(data[color_by].unique()),
-                                list(range(len(data[color_by].unique()))))
-                        )
-
-                        c = [sample_dict[i] for i in data[color_by]]
-
-                        ax_cluster.scatter(
-                            data['emb1'], data['emb2'], data['emb3'],
-                            c=c, cmap=cmap, alpha=1.0, s=point_size,
-                            ec='k', linewidth=0.0)
-
-                        ax_cluster.set_title('HDBSCAN', fontsize=9)
-                        ax_cluster.set_xticklabels([])
-                        ax_cluster.set_yticklabels([])
-                        ax_cluster.set_zticklabels([])
-                        ax_cluster.xaxis._axinfo['grid'].update(
-                            {'linewidth': 0.5}
-                        )
-                        ax_cluster.yaxis._axinfo['grid'].update(
-                            {'linewidth': 0.5}
-                        )
-                        ax_cluster.zaxis._axinfo['grid'].update(
-                            {'linewidth': 0.5}
-                        )
-
-                        legend_elements = []
-                        for e, i in enumerate(natsorted(data[color_by].unique())):
-
-                            hi_markers = cluster_expression(
-                                df=data, markers=abx_channels, cluster=i,
-                                num_proteins=3,
-                                clus_dim=self.dimensionEmbedding
-                            )
-
-                            legend_elements.append(
-                                Line2D([0], [0], marker='o',
-                                       color='none',
-                                       label=f'Cluster {i}: {hi_markers}',
-                                       markerfacecolor=cmap.colors[e],
-                                       markeredgecolor='none',
-                                       lw=0.001, markersize=6)
-                            )
-
-                        ax_cluster.legend(
-                            handles=legend_elements, prop={'size': 6},
-                            loc='upper left',
-                            bbox_to_anchor=(0, 0),
-                            bbox_transform=ax_cluster.transAxes,
-                            frameon=False)
-
-                    elif color_by == 'class':
-
-                        title = 'Gating'
-                        
-                        if 'class' not in data.columns:
-                            c = 'gainsboro'
-                            legend_elements = []
-                        
-                        else:
-                            # build cmap
-                            cmap = categorical_cmap(
-                                numUniqueSamples=data['class'].nunique(),
-                                numCatagories=10, cmap='tab10',
-                                continuous=False
-                            )
-
-                            if 'unclassified' in data['class'].unique():
-                                cmap = ListedColormap(
-                                    np.insert(arr=cmap.colors, obj=0,
-                                              values=[0.0, 0.0, 0.0], axis=0)
-                                )
-                                cmap = ListedColormap(cmap.colors[:-1])
-
-                                order = (
-                                    ['unclassified'] +
-                                    list(
-                                        data['class']
-                                        .value_counts()
-                                        .drop('unclassified')
-                                        .index)
-                                )
-                                class_dict = dict(
-                                    zip(order, list(range(len(order))))
-                                )
-                            else:
-                                class_dict = dict(
-                                    zip(data['class'].value_counts().index,
-                                        list(range(len(data['class'].nunique()))))
-                                )
-
-                            c = [class_dict[i] for i in data['class']]
-
-                            legend_elements = []
-                            for vector_name, color_idx in class_dict.items():
-                                legend_elements.append(
-                                    Line2D([0], [0], marker='o',
-                                           color='none', label=vector_name,
-                                           markerfacecolor=cmap.colors[
-                                            color_idx],
-                                           markeredgecolor='none', lw=0.001,
-                                           markersize=10)
-                                )
-                        
-                        ax_gate.cla()
-                        
-                        ax_gate.scatter(
-                            data['emb1'], data['emb2'], data['emb3'],
-                            c=c, cmap=cmap, alpha=1.0, s=point_size,
-                            ec='k', linewidth=0.0)
-
-                        ax_gate.set_title(title, fontsize=9)
-                        ax_gate.set_xticklabels([])
-                        ax_gate.set_yticklabels([])
-                        ax_gate.set_zticklabels([])
-
-                        ax_gate.xaxis._axinfo['grid'].update(
-                            {'linewidth': 0.5})
-                        ax_gate.yaxis._axinfo['grid'].update(
-                            {'linewidth': 0.5})
-                        ax_gate.zaxis._axinfo['grid'].update(
-                            {'linewidth': 0.5})
-
-                        ax_gate.legend(
-                            handles=legend_elements, prop={'size': 20},
-                            loc='upper left',
-                            bbox_to_anchor=(0, 0),
-                            bbox_transform=ax_gate.transAxes,
-                            frameon=False)
-
-                    elif color_by == 'annotation':
-
-                        # build cmap
-                        cmap = categorical_cmap(
-                            numUniqueSamples=len(
-                                data[self.colormapAnnotationClustering].unique()),
-                            numCatagories=10, cmap='tab10', continuous=False
-                        )
-
-                        sample_dict = dict(
-                            zip(natsorted(
-                                data[
-                                    self.colormapAnnotationClustering].unique()),
-                                list(range(
-                                    len(data[self.colormapAnnotationClustering]
-                                     .unique())))))
-
-                        c = [
-                            sample_dict[i] for i in
-                            data[self.colormapAnnotationClustering]
-                        ]
-
-                        ax_sample.scatter(
-                            data['emb1'], data['emb2'], data['emb3'],
-                            c=c, cmap=cmap, alpha=1.0, s=point_size, ec='k',
-                            linewidth=0.0
-                        )
-
-                        ax_sample.set_title(
-                            self.colormapAnnotationClustering, fontsize=9
-                        )
-                        ax_sample.set_xticklabels([])
-                        ax_sample.set_yticklabels([])
-                        ax_sample.set_zticklabels([])
-                        ax_sample.xaxis._axinfo['grid'].update(
-                            {'linewidth': 0.5}
-                        )
-                        ax_sample.yaxis._axinfo['grid'].update(
-                            {'linewidth': 0.5}
-                        )
-                        ax_sample.zaxis._axinfo['grid'].update(
-                            {'linewidth': 0.5}
-                        )
-
-                        legend_elements = []
-                        for e, i in enumerate(natsorted(
-                            data[self.colormapAnnotationClustering].unique())
-                        ):
-
-                            if i == highlight:
-                                markeredgecolor = 'k'
-                            else:
-                                markeredgecolor = 'none'
-
-                            legend_elements.append(
-                                Line2D([0], [0], marker='o', color='none',
-                                       label=i,
-                                       markerfacecolor=cmap.colors[e], 
-                                       markeredgecolor=markeredgecolor,
-                                       lw=0.001, markersize=6)
-                            )
-                        
-                        ax_sample.legend(
-                            handles=legend_elements, prop={'size': 6},
-                            loc='upper left',
-                            bbox_to_anchor=(0, 0),
-                            bbox_transform=ax_sample.transAxes,
-                            frameon=False)
-
-            cluster_layout.addWidget(
-                NavigationToolbar(cluster_canvas, cluster_widget)
-            )
-            cluster_layout.addWidget(cluster_canvas)
-
-            if not all_minus_one:
-                fig_silho.show()
-
-            if embedding.shape[1] == 2:
-
-                # must call draw() before creating selector,
-                # or alpha setting doesn't work.
-                fig.canvas.draw()
-
-                if selector:
-                    selector.disconnect()
-                selector = SelectFromCollection(
-                    ax_cluster, cluster_paths)
-
-            ###############################################################
-            @magicgui(
-                layout='horizontal',
-                call_button='View Lassoed Points',
-                sample_name={
-                 'choices': list(natsorted(data['Sample'].unique())), 
-                 'label': 'Sample'},
-            )
-            def sample_selector(sample_name: str):
-
-                return sample_name
-
-            ###############################################################
-            @sample_selector.called.connect
-            def sample_selector_callback(value: str):
-
-                print()
-                napari.utils.notifications.show_info(
-                    f'Sample selection: {value}'
-                )
-
-                # if cells lassoed
-                if selector.ind is None or len(selector.ind) == 0:
-
-                    print()
-                    napari.utils.notifications.show_warning(
-                        'Cells must be lassoed in HDBSCAN plot '
-                        'before sample inspection.'
-                    )
-                    pass
-
-                else:
-
-                    # superimpose centroids of lassoed noisy cells
-                    # colored by stage removed over channel images
-
-                    # if valid sample name entered
-                    if value in data['Sample'].unique():
-
-                        # show highest expression channels
-                        lasso = data.loc[data.index.isin(selector.ind)].copy()
-
-                        # assign lassoed data a dummy
-                        # cluster variable and get highest
-                        # expressed markers across channels
-                        lasso[f'cluster_{self.dimensionEmbedding}d'] = 1000
-
-                        hi_markers = cluster_expression(
-                            df=lasso, markers=abx_channels, cluster=1000,
-                            num_proteins=3,
-                            clus_dim=self.dimensionEmbedding
-                        )
-
-                        # remove previous samples' image layers
-                        for i in reversed(range(0, len(viewer.layers))):
-                            viewer.layers.pop(i)
-
-                        if self.showAbChannels:
-
-                            for ch in reversed(abx_channels):
-                                channel_number = marker_channel_number(
-                                    self, markers, ch
-                                )
-
-                                # read antibody image
-                                file_path = get_filepath(
-                                    self, check, value, 'TIF'
-                                )
-                                img, min, max = single_channel_pyramid(
-                                    file_path, channel=channel_number
-                                )
-                                viewer.add_image(
-                                    img, rgb=False, blending='additive',
-                                    colormap='green', visible=False, name=ch,
-                                    contrast_limits=(min, max)
-                                )
-
-                        centroids = data[['Y_centroid', 'X_centroid']][
-                            (data.index.isin(selector.ind)) & 
-                            (data['Sample'] == value)
-                        ]
-
-                        viewer.add_points(
-                            centroids, name='lassoed cells', visible=True,
-                            face_color='yellow', border_width=0.0, size=4.0
-                        )
-
-                        # read segmentation outlines, add to Napari
-                        file_path = get_filepath(self, check, value, 'SEG')
-                        seg, min, max = single_channel_pyramid(
-                            file_path, channel=0
-                        )
-                        viewer.add_image(
-                            seg, rgb=False, blending='additive',
-                            colormap='gray', visible=False,
-                            name='segmentation', contrast_limits=(min, max)
-                        )
-
-                        # read first DNA, add to Napari
-                        file_path = get_filepath(self, check, value, 'TIF')
-                        channel_number = marker_channel_number(
-                            self, markers, self.counterstainChannel
-                        )
-                        dna_first, min, max = single_channel_pyramid(
-                            file_path, channel=channel_number
-                        )
-                        viewer.add_image(
-                            dna_first, rgb=False, blending='additive',
-                            opacity=0.5, colormap='gray', visible=True,
-                            name=self.counterstainChannel,
-                            contrast_limits=(min, max)
-                        )
-
-                        # apply contrast limits if they exist
-                        try:
-                            viewer.layers[
-                                f'{self.counterstainChannel}'].contrast_limits = (
-                                qc_report['setContrast'][
-                                    self.counterstainChannel]
-                                [0],
-                                qc_report['setContrast'][
-                                    self.counterstainChannel]
-                                [1]
-                            )
-
-                            for ch in reversed(abx_channels):
-                                viewer.layers[ch].contrast_limits = (
-                                    qc_report['setContrast'][ch][0],
-                                    qc_report['setContrast'][ch][1]
-                                ) 
-                            logger.info(
-                                'Existing contrast settings applied.'
-                            )
-                        except:
-                            pass
-                        
-                        print()
-                        logger.info(
-                            f'Top three expressed markers {hi_markers} '
-                            '(raw expression values, not z-scores)'
-                        )
-                        napari.utils.notifications.show_info(
-                            f'Viewing lassoed cells in sample {value}'
-                        )
-
-                    else:
-                        print()
-                        napari.utils.notifications.show_warning(
-                            'Sample name not in filtered data.'
-                        )
-                        pass
-
-            ###############################################################
-
-            sample_selector.native.setSizePolicy(
-                QtWidgets.QSizePolicy.Maximum,
-                QtWidgets.QSizePolicy.Maximum,
-            )
-
-            ###############################################################
-            
-            @magicgui(layout='horizontal', call_button='Save')
-            def save_selector():
-
-                current_MCS = cluster_and_plot[0].value
-
-                print()
-                logger.info(f'Saving current min cluster size: {current_MCS}')
-                qc_report['clustering'][
-                    f'MCS_{self.dimensionEmbedding}d'] = current_MCS
-
-                # sort and dump updated qc_report to YAML file
-                qc_report_sorted = sort_qc_report(
-                    qc_report, module='clustering', order=None
-                )
-                f = open(report_path, 'w')
-                yaml.dump(
-                    qc_report_sorted, f, sort_keys=False, allow_unicode=False
-                )
-                
-                # ensure silhouette plot is closed 
-                plt.close('all')  
-                
-                if embedding.shape[1] == 2:
-                    print()
-                    logger.info('Saving 2D cluster plot')
-
-                    if selector:
-                        selector.disconnect()
-
-                    fig.savefig(
-                        os.path.join(
-                            dim_dir,
-                            f'{self.embeddingAlgorithm}_{current_MCS}.png'),
-                        bbox_inches='tight', dpi=1000
-                    )
-
-                    fig_silho.savefig(
-                        os.path.join(
-                            dim_dir, 
-                            f'{self.embeddingAlgorithm}_{current_MCS}_silho.png'),
-                        bbox_inches='tight', dpi=1000
-                    )
-                    fig_silho.savefig(
-                        os.path.join(
-                            dim_dir, 
-                            f'{self.embeddingAlgorithm}_{current_MCS}_silho.pdf'),
-                        bbox_inches='tight'
-                    )
-
-                elif embedding.shape[1] == 3:
-                    print()
-                    logger.info('Saving 3D cluster plot')
-
-                    def animate(i):
-                        ax_cluster.view_init(elev=10., azim=i)
-                        ax_gate.view_init(elev=10., azim=i)
-                        ax_sample.view_init(elev=10., azim=i)
-                        return fig,
-
-                    anim = animation.FuncAnimation(
-                        fig, animate, frames=360, interval=20, blit=True)
-
-                    anim.save(os.path.join(
-                        dim_dir,
-                        f'{self.embeddingAlgorithm}_'
-                        f'{current_MCS}.mp4'), dpi=500, fps=30,
-                        extra_args=['-vcodec', 'libx264'],
-                        savefig_kwargs={'bbox_inches': 'tight'})
-
-                QTimer().singleShot(0, viewer.close)
-
-            ###############################################################
-
-            save_selector.native.setSizePolicy(
-                QtWidgets.QSizePolicy.Maximum,
-                QtWidgets.QSizePolicy.Maximum,
-            )
-
-            ###############################################################
-            
-            if self.dimensionEmbedding == 2:
-                cluster_layout.addWidget(sample_selector.native)
-
-            cluster_layout.addWidget(save_selector.native)
-
-            return MCS
-
-        ###################################################################
-
-        cluster_and_plot.native.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed,
-            QtWidgets.QSizePolicy.Maximum,
-        )
-
-        ###################################################################
-        @magicgui(
-            layout='horizontal',
-            call_button='Sweep Range',
-            lowerMCS={'label': 'Lower MCS', 'step': 1},
-            upperMCS={'label': 'Upper MCS', 'step': 1},
-        )
-        def sweep_MCS(lowerMCS: int = 200, upperMCS: int = 200,):
-
-            rnge = list(
-                range(lowerMCS, upperMCS + 1, 1))
-
-            print()
-            for i in rnge:
-
-                clustering = hdbscan.HDBSCAN(
-                    min_cluster_size=i,
-                    min_samples=None,
-                    metric='euclidean', alpha=1.0, p=None,
-                    algorithm='best', leaf_size=40,
-                    memory=Memory(
-                        location=None),
-                    approx_min_span_tree=True,
-                    gen_min_span_tree=False,
-                    core_dist_n_jobs=-1,
-                    cluster_selection_method='eom',
-                    allow_single_cluster=False,
-                    prediction_data=False,
-                    match_reference_implementation=False).fit(
-                        clustering_input)
-
-                data[f'cluster_{self.dimensionEmbedding}d'] = (
-                    clustering.labels_
-                )
-
-                logger.info(
-                    f'min_cluster_size = {i} {np.unique(clustering.labels_)}'
-                )
-
-                silho_input = clustering_input.copy()
-                silho_input[
-                    f'cluster_{self.dimensionEmbedding}d'] = clustering.labels_
-                silho_input = silho_input[
-                    silho_input[f'cluster_{self.dimensionEmbedding}d'] != -1
-                ]
-
-                all_minus_one = (silho_input[f'cluster_{self.dimensionEmbedding}d'] == -1).all()
-            
-                if not all_minus_one:
-                    
-                    # subsample clustered data for silhouette analysis
-                    silho_subset = silho_input.head(50000)
-
-                    embed_cols = [
-                        i for i in silho_subset.columns if 'emb' in i
-                    ]
-
-                    silhouette_avg = silhouette_score(
-                        silho_subset[embed_cols],
-                        silho_subset[f'cluster_{self.dimensionEmbedding}d']
-                    )
-
-                    total_clusters = len(
-                        silho_input[
-                            f'cluster_{self.dimensionEmbedding}d'].unique()
-                    )
-
-                    n_clusters = len(
-                        silho_subset[
-                            f'cluster_{self.dimensionEmbedding}d'].unique()
-                    )
-
-                    logger.info(
-                        ('Average silhouette score for %d/%d clusters in '
-                         'silhouette data subset: %f'
-                         % (n_clusters, total_clusters, silhouette_avg))
-                    )
-                    print()
-
-                else:
-                    logger.info(
-                        'HDBSCAN determined that all data points are '
-                        'ambiguous (-1), skipping silhouette scoring.'
-                    )
-
-        #######################################################################
-
-        sweep_MCS.native.setSizePolicy(
-            QtWidgets.QSizePolicy.Maximum,
-            QtWidgets.QSizePolicy.Maximum,
-        )
-
-        viewer.window.add_dock_widget(
-            cluster_and_plot, name='Plot Single MCS', area='right'
-        )
-
-        viewer.window.add_dock_widget(
-            sweep_MCS, name='Sweep MCS Range', area='right'
-        )
-
-        viewer.window.add_dock_widget(
-            cluster_widget, name='Clustering Result', area='right'
-        )
-
-        viewer.scale_bar.visible = True
-        viewer.scale_bar.unit = 'um'
-
-        napari.run()
-
-        print()
-
-    ###########################################################################
-    # apply final MCS and return data from clustering module
-    try:
-        if check_report_structure(report_path):
-            qc_report = yaml.safe_load(open(report_path))
-            final_mcs_entry = qc_report[
-                'clustering'][f'MCS_{self.dimensionEmbedding}d']
-        else:
-            print()
-            logger.info(
-                'Aborting; clustering keys in QC report not formatted '
-                'correctly.Reinitializing reclass.parquet, setting chunk '
-                'index to 0. Please re-run clustering module to make MCS '
-                'and reclass threshold selections.'
-            )
-    except FileNotFoundError:
-        print()
         logger.info(
-            'Aborting; QC report not found. Ensure cylinter_report.yml is '
-            'stored at top-level of CyLinter output file or re-start pipeline '
-            'to start filtering data.'
+            f'  min_cluster_size = {mcs} -> clusters: {unique_labels}'
         )
-        sys.exit()
 
-    logger.info(f'Applying saved minimum cluster size: {final_mcs_entry}')
+        # Check if all points are noise
+        non_noise = labels[labels != -1]
+        if len(non_noise) == 0 or len(np.unique(non_noise)) < 2:
+            logger.info(
+                f'  MCS={mcs}: all noise or < 2 clusters, '
+                'skipping silhouette scoring.'
+            )
+            silhouette_scores[mcs] = None
+            continue
 
-    clustering = hdbscan.HDBSCAN(
-        min_cluster_size=final_mcs_entry,
+        all_noise = False
+
+        # Compute silhouette score on non-noise points
+        # Subsample for efficiency
+        silho_input = clustering_input.copy()
+        silho_input['_labels'] = labels
+        silho_input = silho_input[silho_input['_labels'] != -1]
+        silho_subset = silho_input.head(50000)
+
+        embed_cols = [c for c in silho_subset.columns if c.startswith('emb')]
+
+        try:
+            silhouette_avg = silhouette_score(
+                silho_subset[embed_cols],
+                silho_subset['_labels']
+            )
+        except Exception as e:
+            logger.warning(
+                f'  Silhouette score computation failed for MCS={mcs}: {e}'
+            )
+            silhouette_scores[mcs] = None
+            continue
+
+        n_clusters = len(silho_input['_labels'].unique())
+        total_clusters = len(np.unique(labels[labels != -1]))
+
+        logger.info(
+            f'  MCS={mcs}: average silhouette score for '
+            f'{n_clusters}/{total_clusters} clusters = {silhouette_avg:.4f}'
+        )
+
+        silhouette_scores[mcs] = float(silhouette_avg)
+
+    ###########################################################################
+    # Select optimal MCS
+
+    if all_noise:
+        # All candidates produced all-noise results -> fallback
+        best_mcs = DEFAULT_FALLBACK_MCS
+        logger.warning(
+            f'All candidate MCS values produced all-noise clustering results. '
+            f'Falling back to default MCS={best_mcs}.'
+        )
+    else:
+        # Select MCS with highest silhouette score
+        valid_scores = {
+            k: v for k, v in silhouette_scores.items() if v is not None
+        }
+        best_mcs = max(valid_scores, key=valid_scores.get)
+        logger.info(
+            f'Best MCS = {best_mcs} with silhouette score = '
+            f'{valid_scores[best_mcs]:.4f}'
+        )
+
+    ###########################################################################
+    # Run final clustering with best MCS to get review data
+
+    final_clust = hdbscan.HDBSCAN(
+        min_cluster_size=best_mcs,
         min_samples=None,
         metric='euclidean', alpha=1.0, p=None,
         algorithm='best', leaf_size=40,
@@ -1590,15 +494,477 @@ def clustering(data, self, args):
         allow_single_cluster=False,
         prediction_data=False,
         match_reference_implementation=False).fit(clustering_input)
-    data[f'cluster_{self.dimensionEmbedding}d'] = clustering.labels_
 
-    data = reorganize_dfcolumns(data, markers, self.dimensionEmbedding)
+    final_labels = final_clust.labels_
+    data[f'cluster_{self.dimensionEmbedding}d'] = final_labels
 
-    # save dataframe in standard CSV format for analysis outside CyLinter
-    data.to_csv(
-        os.path.join(self.outDir, 'checkpoints', 'clustering.csv'), index=False
+    # Compute silhouette data for the final clustering (for report)
+    silhouette_plot_data = None
+    non_noise_final = final_labels[final_labels != -1]
+    if len(non_noise_final) > 0 and len(np.unique(non_noise_final)) >= 2:
+        silho_input = clustering_input.copy()
+        silho_input['_labels'] = final_labels
+        silho_input = silho_input[silho_input['_labels'] != -1]
+        silho_subset = silho_input.head(50000)
+        embed_cols = [c for c in silho_subset.columns if c.startswith('emb')]
+
+        try:
+            sample_silhouette_values = silhouette_samples(
+                silho_subset[embed_cols],
+                silho_subset['_labels']
+            )
+            final_silhouette_avg = silhouette_score(
+                silho_subset[embed_cols],
+                silho_subset['_labels']
+            )
+            silhouette_plot_data = {
+                'sample_values': sample_silhouette_values,
+                'labels': silho_subset['_labels'].values,
+                'avg_score': float(final_silhouette_avg),
+            }
+        except Exception as e:
+            logger.warning(f'Failed to compute silhouette data: {e}')
+
+    return ModuleResult(
+        params={
+            'mcs': int(best_mcs),
+            'silhouette_scores': silhouette_scores,
+            'abx_channels': abx_channels,
+            'markers': markers,
+        },
+        review_data={
+            'embedding': embedding,
+            'cluster_labels': final_labels.copy(),
+            'silhouette_plot_data': silhouette_plot_data,
+            'silhouette_scores': silhouette_scores,
+            'emb_dim': self.dimensionEmbedding,
+            'data_for_plots': data.copy(),
+        },
+        metadata={}
     )
-    
+
+
+def apply(data_from_compute, params, self, config):
+    """使用最优 MCS 执行最终聚类，将聚类标签添加到数据中。
+
+    Note: data_from_compute is the data already processed in compute
+    (with embedding columns and cluster labels). We use it directly
+    since compute already ran the final clustering.
+
+    Args:
+        data_from_compute: pd.DataFrame from compute (with cluster labels)
+        params: dict from compute result
+        self: QC 实例
+        config: Config 实例
+
+    Returns:
+        pd.DataFrame，包含聚类标签的数据
+    """
+    best_mcs = params['mcs']
+    silhouette_scores = params['silhouette_scores']
+    markers = params['markers']
+
+    # Write to QC Report
+    report_path = os.path.join(self.outDir, 'cylinter_report.yml')
+    try:
+        qc_report = yaml.safe_load(open(report_path))
+        if qc_report is None:
+            qc_report = {}
+    except Exception:
+        qc_report = {}
+
+    if 'clustering' not in qc_report:
+        qc_report['clustering'] = {}
+
+    qc_report['clustering'][f'MCS_{self.dimensionEmbedding}d'] = int(best_mcs)
+
+    # Write silhouette scores to QC report
+    scores_for_report = {}
+    for mcs_val, score in silhouette_scores.items():
+        if score is not None:
+            scores_for_report[int(mcs_val)] = round(float(score), 4)
+        else:
+            scores_for_report[int(mcs_val)] = 'all_noise'
+    qc_report['clustering']['silhouette_scores'] = scores_for_report
+
+    qc_report_sorted = sort_qc_report(
+        qc_report, module='clustering', order=None
+    )
+    with open(report_path, 'w') as f:
+        yaml.dump(qc_report_sorted, f, sort_keys=False, allow_unicode=False)
+
+    logger.info(f'Applied min_cluster_size = {best_mcs}')
+
+    # The data already has cluster labels from compute
+    # Reorganize columns
+    data_from_compute = reorganize_dfcolumns(
+        data_from_compute, markers, self.dimensionEmbedding
+    )
+
+    # Save dataframe in standard CSV format for analysis outside CyLinter
+    csv_path = os.path.join(
+        self.outDir, 'checkpoints', 'clustering.csv')
+    data_from_compute.to_csv(csv_path, index=False)
+
+    return data_from_compute
+
+
+
+def generate_report(review_data, params, report_dir, report_builder=None):
+    """生成包含 UMAP 嵌入图（按聚类着色）和轮廓系数图的 HTML 报告。
+
+    Args:
+        review_data: compute 返回的 review_data
+        params: dict from compute result
+        report_dir: 报告输出目录
+        report_builder: ReportBuilder 实例（可选）
+
+    Returns:
+        str，生成的 HTML 报告文件路径
+    """
+    if report_builder is None:
+        report_builder = ReportBuilder(
+            report_dir=report_dir, module_name='clustering'
+        )
+
+    best_mcs = params['mcs']
+    silhouette_scores = params.get('silhouette_scores', {})
+    emb_dim = review_data.get('emb_dim', 2)
+
+    # Parameter summary table
+    param_table = {
+        'Best MCS (min_cluster_size)': str(best_mcs),
+        'Embedding Dimension': str(emb_dim),
+    }
+    for mcs_val, score in sorted(silhouette_scores.items()):
+        if score is not None:
+            param_table[f'Silhouette Score (MCS={mcs_val})'] = f'{score:.4f}'
+        else:
+            param_table[f'Silhouette Score (MCS={mcs_val})'] = 'all noise'
+    report_builder.add_parameter_table(param_table)
+
+    embedding = review_data.get('embedding')
+    cluster_labels = review_data.get('cluster_labels')
+    silhouette_plot_data = review_data.get('silhouette_plot_data')
+    data_for_plots = review_data.get('data_for_plots')
+
+    if embedding is None or cluster_labels is None:
+        report_builder.add_section(
+            title='Clustering Summary',
+            content='No embedding data available.')
+        return report_builder.build()
+
+    # Define point size
+    n_points = len(cluster_labels)
+    point_size = max(5000 / n_points, 0.5) if n_points >= 20000 else 4
+
+    ###########################################################################
+    # Plot 1: UMAP embedding colored by cluster
+
+    unique_clusters = np.unique(cluster_labels)
+    n_clusters = len(unique_clusters)
+
+    if emb_dim == 2 and embedding.shape[1] >= 2:
+        fig_emb, ax = plt.subplots(figsize=(10, 8))
+
+        if n_clusters > 0:
+            try:
+                cmap = categorical_cmap(
+                    numUniqueSamples=n_clusters,
+                    numCatagories=10, cmap='tab10', continuous=False)
+                if -1 in unique_clusters:
+                    cmap = ListedColormap(
+                        np.insert(arr=cmap.colors, obj=0,
+                                  values=[0, 0, 0], axis=0))
+                    trim = len(cmap.colors) - n_clusters
+                    if trim > 0:
+                        cmap = ListedColormap(cmap.colors[:-trim])
+            except Exception:
+                cmap = 'tab10'
+
+            cluster_map = dict(zip(
+                sorted(unique_clusters), range(n_clusters)))
+            c = [cluster_map[cl] for cl in cluster_labels]
+
+            ax.scatter(
+                embedding[:, 0], embedding[:, 1],
+                c=c, cmap=cmap, alpha=1.0,
+                s=point_size, ec='none', linewidth=0.0)
+
+        ax.set_title(f'HDBSCAN Clustering (MCS={best_mcs})', fontsize=12)
+        ax.set_aspect('equal')
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(False)
+
+        # Legend
+        legend_elements = []
+        abx_channels = params.get('abx_channels', [])
+        for e, cl in enumerate(sorted(unique_clusters)):
+            if data_for_plots is not None and abx_channels:
+                try:
+                    hi_markers = cluster_expression(
+                        df=data_for_plots, markers=abx_channels,
+                        cluster=cl, num_proteins=3,
+                        clus_dim=emb_dim
+                    )
+                except Exception:
+                    hi_markers = ''
+            else:
+                hi_markers = ''
+
+            label = f'C{cl}: {hi_markers}' if cl != -1 else f'Noise (-1)'
+            try:
+                color = cmap.colors[e] if hasattr(cmap, 'colors') else 'gray'
+            except (IndexError, AttributeError):
+                color = 'gray'
+            legend_elements.append(
+                Line2D([0], [0], marker='o', color='none', label=label,
+                       markerfacecolor=color, markeredgecolor='none',
+                       lw=0.001, markersize=8))
+
+        ax.legend(
+            handles=legend_elements, prop={'size': 7},
+            loc='upper left', frameon=False)
+
+        fig_emb.tight_layout()
+
+        report_builder.add_section(
+            title=f'UMAP Embedding (MCS={best_mcs})',
+            content=(
+                f'Total cells: {n_points}, '
+                f'Clusters: {n_clusters} '
+                f'(including noise)'),
+            figures=[fig_emb])
+
+    elif emb_dim == 3 and embedding.shape[1] >= 3:
+        fig_emb = plt.figure(figsize=(10, 8))
+        ax = fig_emb.add_subplot(111, projection='3d')
+
+        if n_clusters > 0:
+            try:
+                cmap = categorical_cmap(
+                    numUniqueSamples=n_clusters,
+                    numCatagories=10, cmap='tab10', continuous=False)
+                if -1 in unique_clusters:
+                    cmap = ListedColormap(
+                        np.insert(arr=cmap.colors, obj=0,
+                                  values=[0, 0, 0], axis=0))
+                    trim = len(cmap.colors) - n_clusters
+                    if trim > 0:
+                        cmap = ListedColormap(cmap.colors[:-trim])
+            except Exception:
+                cmap = 'tab10'
+
+            cluster_map = dict(zip(
+                sorted(unique_clusters), range(n_clusters)))
+            c = [cluster_map[cl] for cl in cluster_labels]
+
+            ax.scatter(
+                embedding[:, 0], embedding[:, 1], embedding[:, 2],
+                c=c, cmap=cmap, alpha=1.0,
+                s=point_size, ec='none', linewidth=0.0)
+
+        ax.set_title(f'HDBSCAN Clustering (MCS={best_mcs})', fontsize=12)
+        ax.set_xticklabels([])
+        ax.set_yticklabels([])
+        ax.set_zticklabels([])
+
+        fig_emb.tight_layout()
+
+        report_builder.add_section(
+            title=f'3D Embedding (MCS={best_mcs})',
+            content=f'Total cells: {n_points}, Clusters: {n_clusters}',
+            figures=[fig_emb])
+
+    ###########################################################################
+    # Plot 2: Silhouette coefficient plot
+
+    if silhouette_plot_data is not None:
+        sample_values = silhouette_plot_data['sample_values']
+        labels = silhouette_plot_data['labels']
+        avg_score = silhouette_plot_data['avg_score']
+
+        unique_labels_silho = sorted(np.unique(labels))
+        n_clusters_silho = len(unique_labels_silho)
+
+        try:
+            cmap_silho = categorical_cmap(
+                numUniqueSamples=n_clusters_silho,
+                numCatagories=10, cmap='tab10', continuous=False)
+        except Exception:
+            cmap_silho = None
+
+        silhouette_spacer = 1000
+
+        fig_silho, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 7))
+
+        ax1.set_xlim([-1, 1])
+        ax1.set_ylim(
+            [0, len(labels) + (n_clusters_silho + 1) * silhouette_spacer])
+
+        y_lower = silhouette_spacer
+        for i in unique_labels_silho:
+            ith_values = sample_values[labels == i]
+            ith_values = np.sort(ith_values)
+            size_cluster_i = ith_values.shape[0]
+            y_upper = y_lower + size_cluster_i
+
+            try:
+                color = cmap_silho.colors[
+                    unique_labels_silho.index(i)]
+            except (IndexError, AttributeError):
+                color = 'gray'
+
+            ax1.fill_betweenx(
+                np.arange(y_lower, y_upper), 0, ith_values,
+                facecolor=color, edgecolor=color, alpha=0.7)
+
+            ax1.text(
+                0.0, y_lower + 0.5 * size_cluster_i, str(i),
+                fontdict={'size': max(20 / np.log(max(n_clusters_silho, 2)), 6)})
+
+            y_lower = y_upper + silhouette_spacer
+
+        ax1.set_title('Silhouette Plot', fontsize=12)
+        ax1.set_xlabel('Silhouette Coefficients')
+        ax1.set_ylabel('Cluster label')
+        ax1.axvline(x=avg_score, color='r', lw=0.75, linestyle='--')
+        ax1.set_yticks([])
+
+        # Right panel: embedding colored by cluster (for silhouette context)
+        if embedding.shape[1] >= 2:
+            # Use non-noise subset for coloring
+            non_noise_mask = cluster_labels != -1
+            if non_noise_mask.any():
+                non_noise_labels = cluster_labels[non_noise_mask]
+                non_noise_emb = embedding[non_noise_mask]
+
+                unique_nn = sorted(np.unique(non_noise_labels))
+                nn_map = dict(zip(unique_nn, range(len(unique_nn))))
+                c_nn = [nn_map[cl] for cl in non_noise_labels]
+
+                ax2.scatter(
+                    non_noise_emb[:, 0], non_noise_emb[:, 1],
+                    c=c_nn, cmap=cmap_silho, alpha=1.0,
+                    s=point_size, ec='none', linewidth=0.0)
+
+                # Plot cluster centers
+                cluster_centers = pd.DataFrame(
+                    index=unique_nn)
+                for cl in unique_nn:
+                    mask = non_noise_labels == cl
+                    cluster_centers.loc[cl, 'emb1'] = non_noise_emb[mask, 0].mean()
+                    cluster_centers.loc[cl, 'emb2'] = non_noise_emb[mask, 1].mean()
+
+                ax2.scatter(
+                    cluster_centers['emb1'], cluster_centers['emb2'],
+                    marker='o', c='white', alpha=1, s=125, edgecolor='k')
+
+                for idx, row in cluster_centers.iterrows():
+                    ax2.scatter(
+                        row['emb1'], row['emb2'],
+                        marker=f'${idx}$',
+                        alpha=1, s=40, edgecolor='k')
+
+        ax2.set_title('Clustering', fontsize=12)
+        ax2.set_xlabel('Feature Space 1')
+        ax2.set_ylabel('Feature Space 2')
+
+        fig_silho.suptitle(
+            f'MCS={best_mcs}, average silhouette score = {avg_score:.4f}',
+            fontsize=14, fontweight='bold')
+
+        fig_silho.tight_layout()
+
+        report_builder.add_section(
+            title='Silhouette Analysis',
+            content=(
+                f'Average silhouette score: {avg_score:.4f}, '
+                f'MCS: {best_mcs}'),
+            figures=[fig_silho])
+
+    ###########################################################################
+    # Plot 3: Silhouette scores across MCS candidates
+
+    scores_data = review_data.get('silhouette_scores', {})
+    valid_mcs = []
+    valid_scores = []
+    for mcs_val in sorted(scores_data.keys()):
+        score = scores_data[mcs_val]
+        if score is not None:
+            valid_mcs.append(mcs_val)
+            valid_scores.append(score)
+
+    if len(valid_mcs) > 1:
+        fig_sweep, ax = plt.subplots(figsize=(8, 5))
+        ax.plot(valid_mcs, valid_scores, 'o-', color='steelblue',
+                linewidth=2, markersize=8)
+        ax.axvline(x=best_mcs, color='r', linestyle='--', linewidth=1.5,
+                   label=f'Best MCS = {best_mcs}')
+        ax.set_xlabel('Min Cluster Size (MCS)', fontsize=11)
+        ax.set_ylabel('Average Silhouette Score', fontsize=11)
+        ax.set_title('MCS Search Results', fontsize=12)
+        ax.legend(fontsize=10)
+        ax.grid(True, alpha=0.3)
+        fig_sweep.tight_layout()
+
+        report_builder.add_section(
+            title='MCS Search Results',
+            content=(
+                f'Searched {len(scores_data)} candidates, '
+                f'{len(valid_mcs)} produced valid clusters.'),
+            figures=[fig_sweep])
+
+    return report_builder.build()
+
+
+# 顶层入口函数
+def clustering(data, self, args):
+    """clustering 模块入口函数。
+
+    内部调用 compute → apply → generate_report。
+
+    Args:
+        data: pd.DataFrame，输入数据
+        self: QC 实例
+        args: Config 实例
+
+    Returns:
+        pd.DataFrame，处理后的数据
+    """
+    print()
+
+    check, markers_filepath = input_check(self)
+
+    # read marker metadata
+    markers, abx_channels = read_markers(
+        markers_filepath=markers_filepath,
+        counterstain_channel=self.counterstainChannel,
+        markers_to_exclude=self.markersToExclude, data=None
+    )
+
+    # 1. compute：搜索最优 MCS
+    result = compute(data, self, args)
+
+    # 2. apply：使用最优 MCS 执行最终聚类
+    # Note: compute already ran the final clustering on the processed data.
+    # We pass the data from compute's review_data which has cluster labels.
+    data_with_clusters = result.review_data.get('data_for_plots', data)
+    data = apply(data_with_clusters, result.params, self, args)
+
+    # 3. generate_report：生成 HTML 审查报告
+    report_dir = os.path.join(self.outDir, 'reports')
+    try:
+        report_path = generate_report(
+            review_data=result.review_data,
+            params=result.params,
+            report_dir=report_dir
+        )
+        logger.info(f'Report generated: {report_path}')
+    except Exception as e:
+        logger.warning(f'Failed to generate report: {e}')
+
     print()
     print()
     return data
